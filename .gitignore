@@ -79,3 +79,4 @@ xcuserdata/
 *.xcbkptlist
 DerivedData/
 .xcode-derived/
+ios/build-sim/
