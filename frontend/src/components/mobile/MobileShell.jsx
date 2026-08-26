@@ -107,9 +107,6 @@ export default function MobileShell({
     haptic();
     if (tab === 'more') {
       setMoreOpen(true);
-      if (!window.history.state?.more) {
-        window.history.pushState({ more: true }, '');
-      }
       return;
     }
     setMoreOpen(false);
@@ -135,7 +132,7 @@ export default function MobileShell({
 
   return (
     <div className="phone-shell">
-      {specialBack && !showEditor && (
+      {specialBack && !showEditor && !moreOpen && (
         <div className="phone-subhead">
           <button type="button" className="phone-icon-btn" onClick={() => { haptic(); (onBackFromSpecial || specialBack.back)(); }} aria-label="返回">
             <ChevronLeft className="w-6 h-6" />
@@ -146,7 +143,16 @@ export default function MobileShell({
       )}
 
       <div className="phone-body">
-        {children}
+        {moreOpen ? (
+          <div className="phone-more-page">
+            <h1 className="phone-more-heading">全部功能</h1>
+            <Sidebar
+              variant="sheet"
+              onNavigate={() => setMoreOpen(false)}
+              {...sidebarProps}
+            />
+          </div>
+        ) : children}
       </div>
 
       {!hideTabBar && (
@@ -169,21 +175,6 @@ export default function MobileShell({
         </nav>
       )}
 
-      {moreOpen && (
-        <div className="phone-more-overlay" onClick={() => setMoreOpen(false)}>
-          <div className="phone-more-sheet" onClick={(e) => e.stopPropagation()}>
-            <div className="phone-more-handle" />
-            <div className="phone-more-title">全部功能</div>
-            <div className="phone-more-body">
-              <Sidebar
-                variant="sheet"
-                onNavigate={() => setMoreOpen(false)}
-                {...sidebarProps}
-              />
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

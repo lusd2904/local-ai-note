@@ -817,6 +817,7 @@ export default function App() {
         <SyncModal
           isOpen={isSyncModalOpen}
           onClose={() => setIsSyncModalOpen(false)}
+          role={isPhone ? 'client' : 'host'}
           onSyncComplete={async () => {
             await fetchNotes();
             await fetchNotebooks();

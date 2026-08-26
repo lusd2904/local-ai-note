@@ -199,49 +199,28 @@ html.dark .phone-shell,
   color: #0A84FF;
 }
 
-.phone-more-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 70;
-  background: rgba(0, 0, 0, 0.4);
-  display: flex;
-  align-items: flex-end;
-}
-
-.phone-more-sheet {
-  width: 100%;
-  max-height: 86dvh;
-  background: #F2F2F7;
-  border-radius: 16px 16px 0 0;
+.phone-more-page {
+  height: 100%;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
-  padding-bottom: calc(12px + env(safe-area-inset-bottom));
+  background: #F2F2F7;
 }
 
-.dark .phone-more-sheet {
-  background: #1C1C1E;
+.dark .phone-more-page {
+  background: #000;
 }
 
-.phone-more-handle {
-  width: 36px;
-  height: 5px;
-  border-radius: 99px;
-  background: #C6C6C8;
-  margin: 8px auto 4px;
+.phone-more-heading {
+  font-size: 28px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  padding: 8px 16px 4px;
+  color: #111827;
 }
 
-.phone-more-title {
-  text-align: center;
-  font-size: 13px;
-  font-weight: 600;
-  color: #8E8E93;
-  padding-bottom: 6px;
-}
-
-.phone-more-body {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
+.dark .phone-more-heading {
+  color: #fff;
 }
 
 html.phone-ui .h-screen {

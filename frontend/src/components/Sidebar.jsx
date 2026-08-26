@@ -252,7 +252,7 @@ export default function Sidebar({
 
   const [notebooksExpanded, setNotebooksExpanded] = useState(true);
   const [databasesExpanded, setDatabasesExpanded] = useState(true);
-  const [aiSectionExpanded, setAiSectionExpanded] = useState(true);
+  const [aiSectionExpanded, setAiSectionExpanded] = useState(variant !== 'sheet');
 
   const notebookTree = buildTree(notebooks || []);
   const isSheet = variant === 'sheet';
@@ -278,6 +278,7 @@ export default function Sidebar({
     onCreateNotebook(modalName.trim(), modalParentId ? modalParentId : null);
     setIsModalOpen(false);
     setModalName('');
+    notifyNav();
   };
 
   const handleCreateDbSubmit = (e) => {
@@ -287,6 +288,7 @@ export default function Sidebar({
     setIsCreateDbModalOpen(false);
     setDbModalTitle('');
     setDbModalIcon('📊');
+    notifyNav();
   };
 
   if (collapsed && !isSheet) {
@@ -316,7 +318,7 @@ export default function Sidebar({
 
   return (
     <aside className={isSheet
-      ? 'w-full h-full bg-transparent flex flex-col select-none'
+      ? 'w-full flex-1 min-h-0 bg-transparent flex flex-col select-none overflow-hidden'
       : 'w-64 bg-mac-sidebar dark:bg-mac-sidebarDark border-r border-mac-border dark:border-mac-borderDark flex flex-col h-screen select-none shrink-0 transition-colors'
     }>
       {!isSheet && (
@@ -380,7 +382,7 @@ export default function Sidebar({
 
         {/* 🕸️ 知识关系图谱 */}
         <button
-          onClick={() => { onOpenGraphModal(); notifyNav(); }}
+          onClick={onOpenGraphModal}
           style={{ WebkitAppRegion: 'no-drag' }}
           className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm font-medium transition-all text-gray-700 dark:text-gray-300 hover:bg-blue-500/10 hover:text-blue-600 dark:hover:text-blue-400"
         >
@@ -823,7 +825,7 @@ export default function Sidebar({
       {/* 底部系统状态与设置 */}
       <div className="p-3 border-t border-mac-border/50 dark:border-mac-borderDark/50 flex items-center justify-between bg-gray-50/50 dark:bg-gray-900/30">
         <button
-          onClick={() => { onOpenSettings(); notifyNav(); }}
+          onClick={onOpenSettings}
           style={{ WebkitAppRegion: 'no-drag' }}
           className="flex items-center space-x-2 text-xs font-medium text-gray-600 dark:text-gray-400 hover:text-blue-500 dark:hover:text-blue-400 transition min-h-[44px]"
         >
@@ -858,7 +860,7 @@ export default function Sidebar({
 
           {/* 创作打卡热力图快捷入口 */}
           <button
-            onClick={() => { onOpenHeatmapModal(); notifyNav(); }}
+            onClick={onOpenHeatmapModal}
             style={{ WebkitAppRegion: 'no-drag' }}
             className="p-1.5 text-gray-500 hover:text-emerald-500 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 rounded-md transition"
             title="365 天知识产出打卡热力图"
@@ -868,7 +870,7 @@ export default function Sidebar({
 
           {/* 多端同步快捷入口 */}
           <button
-            onClick={() => { onOpenSyncModal(); notifyNav(); }}
+            onClick={onOpenSyncModal}
             style={{ WebkitAppRegion: 'no-drag' }}
             className="p-1.5 text-gray-500 hover:text-blue-500 hover:bg-gray-200 dark:hover:bg-gray-700 rounded-md transition"
             title="多端局域网双向同步与配对"

@@ -1,12 +1,31 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   X, QrCode, Smartphone, Laptop, RefreshCw, CheckCircle2, 
-  AlertCircle, Copy, Check, Wifi, ArrowRightLeft, ShieldCheck, Unlink
+  AlertCircle, Copy, Check, Wifi, ArrowRightLeft, ShieldCheck, Unlink, Camera
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { SyncService } from '../services/syncService';
+import { useIsPhone } from '../hooks/useIsPhone';
 
-export default function SyncModal({ isOpen, onClose, onSyncComplete }) {
+function parsePairingQr(raw) {
+  if (!raw) return null;
+  try {
+    const data = JSON.parse(raw);
+    if (data?.server_url && data?.pairing_code) {
+      return {
+        serverUrl: String(data.server_url).trim(),
+        pairingCode: String(data.pairing_code).trim().toUpperCase()
+      };
+    }
+  } catch {
+    // ignore non-JSON
+  }
+  return null;
+}
+
+export default function SyncModal({ isOpen, onClose, onSyncComplete, role = 'auto' }) {
+  const isPhone = useIsPhone();
+  const isClient = role === 'client' || (role === 'auto' && isPhone);
   const [activeTab, setActiveTab] = useState('mac'); // 'mac' | 'ios'
   const [syncInfo, setSyncInfo] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -19,36 +38,121 @@ export default function SyncModal({ isOpen, onClose, onSyncComplete }) {
   const [syncing, setSyncing] = useState(false);
   const [syncResult, setSyncResult] = useState(null);
   const [errorMsg, setErrorMsg] = useState('');
+  const [scanning, setScanning] = useState(false);
+  const videoRef = useRef(null);
+  const streamRef = useRef(null);
+  const scanTimerRef = useRef(null);
+
+  const stopScanner = () => {
+    if (scanTimerRef.current) {
+      cancelAnimationFrame(scanTimerRef.current);
+      scanTimerRef.current = null;
+    }
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+    setScanning(false);
+  };
 
   useEffect(() => {
     if (isOpen) {
       loadInitialData();
+    } else {
+      stopScanner();
     }
+    return () => stopScanner();
   }, [isOpen]);
 
   const loadInitialData = async () => {
     setLoading(true);
     setErrorMsg('');
     try {
-      // 1. 获取 Mac 服务端信息
-      const info = await SyncService.getMacSyncInfo();
-      if (info) {
-        setSyncInfo(info);
-        if (!clientServerUrl) {
-          setClientServerUrl(`http://${info.server_ip}:${info.port}`);
+      if (!isClient) {
+        const info = await SyncService.getMacSyncInfo();
+        if (info) {
+          setSyncInfo(info);
+          if (!clientServerUrl) {
+            setClientServerUrl(`http://${info.server_ip}:${info.port}`);
+          }
         }
       }
 
-      // 2. 获取客户端配对状态
       const status = await SyncService.getSyncStatus();
       setSyncStatus(status);
-      if (status.isPaired) {
+      if (status.isPaired || isClient) {
         setActiveTab('ios');
       }
     } catch (err) {
       console.error('Failed to load sync info:', err);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const pairWithPayload = async (serverUrl, pairingCode) => {
+    if (!serverUrl?.trim() || !pairingCode?.trim()) {
+      setErrorMsg('请扫描电脑屏幕二维码，或填入电脑上显示的配对码和地址');
+      return;
+    }
+    setLoading(true);
+    setErrorMsg('');
+    try {
+      await SyncService.pairWithMac(serverUrl.trim(), pairingCode.trim());
+      const status = await SyncService.getSyncStatus();
+      setSyncStatus(status);
+      setClientPairCode('');
+      handleRunTwoWaySync();
+    } catch (err) {
+      setErrorMsg(err.response?.data?.detail || err.message || '配对失败，请检查两端是否在同一 Wi-Fi');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const startScanner = async () => {
+    setErrorMsg('');
+    if (!navigator.mediaDevices?.getUserMedia || typeof window.BarcodeDetector !== 'function') {
+      setErrorMsg('当前环境无法扫码，请手动输入电脑上的 6 位配对码');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' } },
+        audio: false
+      });
+      streamRef.current = stream;
+      setScanning(true);
+      requestAnimationFrame(() => {
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          videoRef.current.play().catch(() => {});
+        }
+      });
+      const detector = new window.BarcodeDetector({ formats: ['qr_code'] });
+      const tick = async () => {
+        const video = videoRef.current;
+        if (video && video.readyState >= 2) {
+          try {
+            const codes = await detector.detect(video);
+            const parsed = parsePairingQr(codes?.[0]?.rawValue);
+            if (parsed) {
+              stopScanner();
+              setClientServerUrl(parsed.serverUrl);
+              setClientPairCode(parsed.pairingCode);
+              await pairWithPayload(parsed.serverUrl, parsed.pairingCode);
+              return;
+            }
+          } catch {
+            // keep scanning
+          }
+        }
+        scanTimerRef.current = requestAnimationFrame(tick);
+      };
+      scanTimerRef.current = requestAnimationFrame(tick);
+    } catch (err) {
+      setScanning(false);
+      setErrorMsg('无法打开相机，请允许相机权限，或改为手动输入配对码');
     }
   };
 
@@ -60,28 +164,9 @@ export default function SyncModal({ isOpen, onClose, onSyncComplete }) {
     setTimeout(() => setCopied(false), 2000);
   };
 
-  // iOS 客户端发起配对
   const handlePairSubmit = async (e) => {
     e.preventDefault();
-    if (!clientServerUrl.trim() || !clientPairCode.trim()) {
-      setErrorMsg('请完整填写 Mac 局域网地址和 6 位配对码');
-      return;
-    }
-
-    setLoading(true);
-    setErrorMsg('');
-    try {
-      await SyncService.pairWithMac(clientServerUrl.trim(), clientPairCode.trim());
-      const status = await SyncService.getSyncStatus();
-      setSyncStatus(status);
-      setClientPairCode('');
-      // 配对成功后自动触发一次双向同步
-      handleRunTwoWaySync();
-    } catch (err) {
-      setErrorMsg(err.response?.data?.detail || err.message || '配对失败，请检查两端是否在同一 Wi-Fi');
-    } finally {
-      setLoading(false);
-    }
+    await pairWithPayload(clientServerUrl, clientPairCode);
   };
 
   // 执行一键双向同步
@@ -121,28 +206,30 @@ export default function SyncModal({ isOpen, onClose, onSyncComplete }) {
       <div className="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden flex flex-col max-h-[90vh]">
         {/* 顶部标题栏 */}
         <div className="px-6 py-4 border-b border-gray-100 dark:border-gray-800 flex items-center justify-between bg-gray-50/50 dark:bg-gray-800/30">
-          <div className="flex items-center space-x-2.5">
-            <div className="p-2 rounded-xl bg-blue-500/10 text-blue-600 dark:text-blue-400">
+          <div className="flex items-center space-x-2.5 min-w-0 flex-1 pr-2">
+            <div className="p-2 rounded-xl bg-blue-500/10 text-blue-600 dark:text-blue-400 shrink-0">
               <ArrowRightLeft className="w-5 h-5" />
             </div>
-            <div>
+            <div className="min-w-0">
               <h3 className="text-base font-bold text-gray-900 dark:text-white">
-                多端数据同步与配对
+                {isClient ? '与电脑同步' : '多端数据同步与配对'}
               </h3>
               <p className="text-xs text-gray-500 dark:text-gray-400">
-                同一 Wi-Fi 下免公网直接互通与增量双向同步
+                {isClient
+                  ? '扫电脑二维码，或输入电脑上的配对码'
+                  : '同一 Wi-Fi 下免公网直接互通与增量双向同步'}
               </p>
             </div>
           </div>
           <button
             onClick={onClose}
-            className="p-1.5 rounded-lg hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 transition"
+            className="p-1.5 rounded-lg hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 transition shrink-0"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        {/* 模式选择 Tab */}
+        {!isClient && (
         <div className="flex border-b border-gray-100 dark:border-gray-800 px-6 pt-3 bg-gray-50/30 dark:bg-gray-900">
           <button
             onClick={() => setActiveTab('mac')}
@@ -171,11 +258,11 @@ export default function SyncModal({ isOpen, onClose, onSyncComplete }) {
             )}
           </button>
         </div>
+        )}
 
         {/* 主内容区域 */}
         <div className="p-6 overflow-y-auto space-y-5">
-          {/* TAB 1: macOS 服务端展示 */}
-          {activeTab === 'mac' && (
+          {!isClient && activeTab === 'mac' && (
             <div className="space-y-4">
               <div className="flex items-center space-x-2 text-xs text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/40 p-3 rounded-xl border border-amber-200/60 dark:border-amber-800/40">
                 <Wifi className="w-4 h-4 shrink-0" />
@@ -228,7 +315,7 @@ export default function SyncModal({ isOpen, onClose, onSyncComplete }) {
           )}
 
           {/* TAB 2: iOS 移动端配对与同步 */}
-          {activeTab === 'ios' && (
+          {(isClient || activeTab === 'ios') && (
             <div className="space-y-4">
               {/* 如果已配对 */}
               {syncStatus.isPaired ? (
@@ -290,50 +377,81 @@ export default function SyncModal({ isOpen, onClose, onSyncComplete }) {
                   )}
                 </div>
               ) : (
-                /* 未配对表单 */
-                <form onSubmit={handlePairSubmit} className="space-y-4">
-                  <div className="text-xs text-gray-500 dark:text-gray-400 leading-relaxed">
-                    在下方输入 Mac 屏幕上显示的局域网直连地址与 6 位配对码，即可完成设备信任握手：
-                  </div>
+                <div className="space-y-4">
+                  <p className="text-sm text-gray-600 dark:text-gray-300 leading-relaxed">
+                    手机只需扫描电脑屏幕上的二维码，或填入电脑上显示的 6 位配对码。
+                  </p>
 
-                  <div className="space-y-3">
-                    <div>
-                      <label className="block text-xs font-semibold text-gray-700 dark:text-gray-300 mb-1">
-                        Mac 局域网服务地址
-                      </label>
-                      <input
-                        type="text"
-                        value={clientServerUrl}
-                        onChange={(e) => setClientServerUrl(e.target.value)}
-                        placeholder="例如: http://192.168.1.100:8008"
-                        className="w-full px-3 py-2 text-xs bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl focus:outline-none focus:border-blue-500 font-mono"
-                      />
+                  {scanning ? (
+                    <div className="space-y-3">
+                      <div className="relative overflow-hidden rounded-2xl bg-black aspect-[3/4]">
+                        <video
+                          ref={videoRef}
+                          className="w-full h-full object-cover"
+                          playsInline
+                          muted
+                          autoPlay
+                        />
+                        <div className="absolute inset-8 border-2 border-white/80 rounded-xl pointer-events-none" />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={stopScanner}
+                        className="w-full py-3 bg-gray-100 dark:bg-gray-800 text-gray-800 dark:text-gray-100 rounded-xl font-semibold text-sm"
+                      >
+                        取消扫码
+                      </button>
                     </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={startScanner}
+                      className="w-full py-3.5 bg-blue-500 active:bg-blue-600 text-white rounded-xl font-bold text-[16px] shadow-sm flex items-center justify-center space-x-2 min-h-[48px]"
+                    >
+                      <Camera className="w-5 h-5" />
+                      <span>扫描电脑二维码</span>
+                    </button>
+                  )}
 
+                  <form onSubmit={handlePairSubmit} className="space-y-3">
+                    <div className="text-center text-xs text-gray-400">或手动输入电脑上的配对码</div>
                     <div>
                       <label className="block text-xs font-semibold text-gray-700 dark:text-gray-300 mb-1">
-                        6 位配对安全码
+                        6 位配对码
                       </label>
                       <input
                         type="text"
+                        inputMode="numeric"
                         maxLength={6}
                         value={clientPairCode}
                         onChange={(e) => setClientPairCode(e.target.value.toUpperCase())}
-                        placeholder="例如: 849201"
-                        className="w-full px-3 py-2 text-sm bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl focus:outline-none focus:border-blue-500 font-mono tracking-widest uppercase font-bold"
+                        placeholder="电脑屏幕上的 6 位数字"
+                        className="w-full px-3 py-3 text-base bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl focus:outline-none focus:border-blue-500 font-mono tracking-[0.35em] uppercase font-bold text-center"
                       />
                     </div>
-                  </div>
-
-                  <button
-                    type="submit"
-                    disabled={loading}
-                    className="w-full py-2.5 bg-blue-500 hover:bg-blue-600 disabled:opacity-50 text-white rounded-xl font-bold text-xs shadow transition flex items-center justify-center space-x-1.5"
-                  >
-                    <ShieldCheck className="w-4 h-4" />
-                    <span>{loading ? '正在验证配对...' : '立即验证并配对设备'}</span>
-                  </button>
-                </form>
+                    <div>
+                      <label className="block text-xs font-semibold text-gray-700 dark:text-gray-300 mb-1">
+                        电脑局域网地址
+                      </label>
+                      <input
+                        type="url"
+                        inputMode="url"
+                        value={clientServerUrl}
+                        onChange={(e) => setClientServerUrl(e.target.value)}
+                        placeholder="扫码会自动填入，也可从电脑屏幕抄写"
+                        className="w-full px-3 py-3 text-base bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl focus:outline-none focus:border-blue-500 font-mono"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={loading}
+                      className="w-full py-3 bg-gray-900 dark:bg-white disabled:opacity-50 text-white dark:text-gray-900 rounded-xl font-bold text-sm min-h-[48px] flex items-center justify-center space-x-1.5"
+                    >
+                      <ShieldCheck className="w-4 h-4" />
+                      <span>{loading ? '正在验证配对...' : '用配对码连接'}</span>
+                    </button>
+                  </form>
+                </div>
               )}
 
               {/* 错误提示 */}
