@@ -15,7 +15,7 @@ import {
   Code, Quote, Image as ImageIcon, Sparkles, Wand2, Tag, 
   Folder, Network, Bot, Download, Check, RefreshCw, X, FileText, Lock, Unlock, Eye, EyeOff, BookOpenCheck,
   Table as TableIcon, Minus, Strikethrough, Underline as UnderlineIcon, Copy, Edit3, ChevronDown, CheckCheck,
-  Link2, BookOpen
+  Link2, BookOpen, ChevronLeft, MoreHorizontal
 } from 'lucide-react';
 import { uploadImage, streamAIAnalyze, getNoteBacklinks } from '../api/client';
 import LockModal from './LockModal';
@@ -113,9 +113,16 @@ export function parseTagsFromAIResponse(resText) {
 }
 
 // 🌟 空状态占位视图（当没有选中笔记时显示，无需初始化 Tiptap 引擎）
-function EmptyEditor() {
+function EmptyEditor({ onBack, layout }) {
   return (
-    <div className="flex-1 flex flex-col items-center justify-center bg-mac-editor dark:bg-mac-editorDark text-gray-400 select-none">
+    <div className="flex-1 flex flex-col items-center justify-center bg-mac-editor dark:bg-mac-editorDark text-gray-400 select-none h-full">
+      {layout === 'mobile' && onBack && (
+        <div className="absolute top-0 left-0 right-0 h-12 flex items-center px-1">
+          <button type="button" onClick={onBack} className="p-2 min-w-[44px] min-h-[44px]" aria-label="返回">
+            <ChevronLeft className="w-6 h-6 text-gray-800 dark:text-gray-100" />
+          </button>
+        </div>
+      )}
       <div className="text-center space-y-3">
         <div className="w-16 h-16 rounded-2xl bg-gray-100 dark:bg-gray-800 flex items-center justify-center mx-auto shadow-inner text-gray-300 dark:text-gray-600">
           <FileText className="w-8 h-8" />
@@ -140,7 +147,9 @@ function EditorCore({
   onRelockNote,
   onCloneNote,
   allNotes = [],
-  onSelectNote
+  onSelectNote,
+  layout = 'desktop',
+  onBack
 }) {
   const [title, setTitle] = useState(note?.title || '');
   const [notebookId, setNotebookId] = useState(note?.notebook_id || '');
@@ -211,6 +220,8 @@ function EditorCore({
   const [showTableMenu, setShowTableMenu] = useState(false);
   const [showPolishMenu, setShowPolishMenu] = useState(false);
   const [showExportMenu, setShowExportMenu] = useState(false);
+  const [showMobileMore, setShowMobileMore] = useState(false);
+  const isMobile = layout === 'mobile';
   const tableMenuRef = useRef(null);
   const polishMenuRef = useRef(null);
   const exportMenuRef = useRef(null);
@@ -295,7 +306,7 @@ function EditorCore({
     immediatelyRender: false,
     editorProps: {
       attributes: {
-        class: 'prose dark:prose-invert max-w-none focus:outline-none min-h-[500px] text-sm leading-relaxed px-8 py-6'
+        class: 'prose dark:prose-invert max-w-none focus:outline-none min-h-[500px] text-sm leading-relaxed px-8 py-6 editor-surface'
       },
       // 🌟 拦截粘贴事件：截图粘贴后直接上传并无缝渲染为真实图片，绝不暴露路径字符！
       handlePaste: (view, event) => {
@@ -553,29 +564,70 @@ function EditorCore({
   };
 
   return (
-    <main className="flex-1 bg-mac-editor dark:bg-mac-editorDark flex flex-col h-screen overflow-hidden transition-colors">
-      {/* 顶部主工具栏 (支持拖动窗口) */}
+    <main className={`flex-1 bg-mac-editor dark:bg-mac-editorDark flex flex-col overflow-hidden transition-colors ${isMobile ? 'h-full' : 'h-screen'}`}>
       <div 
-        style={{ WebkitAppRegion: 'drag' }}
-        className="h-12 px-4 border-b border-mac-border dark:border-mac-borderDark flex items-center justify-between gap-2 bg-white/80 dark:bg-gray-900/80 backdrop-blur shrink-0 cursor-default"
+        style={{ WebkitAppRegion: isMobile ? 'no-drag' : 'drag' }}
+        className={`h-12 px-2 sm:px-4 border-b border-mac-border dark:border-mac-borderDark flex items-center justify-between gap-1 bg-white/80 dark:bg-gray-900/80 backdrop-blur shrink-0 cursor-default ${isMobile ? 'min-h-[52px]' : ''}`}
       >
-        {/* 左侧：归属笔记本分类 */}
-        <div className="flex items-center space-x-2 text-xs text-gray-500" style={{ WebkitAppRegion: 'no-drag' }}>
-          <Folder className="w-3.5 h-3.5 text-amber-500" />
+        <div className="flex items-center space-x-1 text-xs text-gray-500 min-w-0 flex-1" style={{ WebkitAppRegion: 'no-drag' }}>
+          {isMobile && onBack && (
+            <button type="button" onClick={onBack} className="p-2 min-w-[44px] min-h-[44px] -ml-1" aria-label="返回列表">
+              <ChevronLeft className="w-6 h-6 text-[#0A84FF]" />
+            </button>
+          )}
+          <Folder className="w-3.5 h-3.5 text-amber-500 shrink-0" />
           <select
             value={notebookId || ''}
             onChange={handleNotebookChange}
-            className="bg-transparent text-gray-700 dark:text-gray-300 font-medium focus:outline-none cursor-pointer hover:text-blue-500 max-w-[180px] truncate"
+            className="bg-transparent text-gray-700 dark:text-gray-300 font-medium focus:outline-none cursor-pointer hover:text-blue-500 max-w-[180px] truncate text-base sm:text-xs"
           >
-            <option value="">（未分类笔记本）</option>
+            <option value="">未分类</option>
             {notebooks.map(nb => (
               <option key={nb.id} value={nb.id}>{nb.name}</option>
             ))}
           </select>
         </div>
 
-        {/* 右侧：脑图、AI 助手、锁管理与 Word 导出 */}
-        <div className="flex items-center space-x-1.5" style={{ WebkitAppRegion: 'no-drag' }}>
+        <div className="flex items-center space-x-1 sm:space-x-1.5 shrink-0" style={{ WebkitAppRegion: 'no-drag' }}>
+          {isMobile && (
+            <>
+              <button
+                onClick={() => onOpenAIChat && onOpenAIChat(note)}
+                className="flex items-center justify-center min-w-[44px] min-h-[44px] bg-blue-500 text-white rounded-full"
+                title="AI 助手"
+              >
+                <Bot className="w-4 h-4" />
+              </button>
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setShowMobileMore((v) => !v)}
+                  className="flex items-center justify-center min-w-[44px] min-h-[44px] rounded-full bg-gray-100 dark:bg-gray-800"
+                  aria-label="更多操作"
+                >
+                  <MoreHorizontal className="w-5 h-5" />
+                </button>
+                {showMobileMore && (
+                  <div className="absolute right-0 top-full mt-1 bg-white dark:bg-gray-800 shadow-2xl border border-gray-200 dark:border-gray-700 rounded-xl overflow-hidden z-50 w-44 py-1">
+                    <button className="w-full text-left px-3 py-3 text-sm" onClick={() => { setIsPreviewMode(!isPreviewMode); setShowMobileMore(false); }}>{isPreviewMode ? '编辑模式' : '阅读模式'}</button>
+                    {!note.is_locked ? (
+                      <button className="w-full text-left px-3 py-3 text-sm" onClick={() => { setLockModalMode('lock'); setIsLockModalOpen(true); setShowMobileMore(false); }}>加锁</button>
+                    ) : (
+                      <>
+                        <button className="w-full text-left px-3 py-3 text-sm" onClick={() => { onRelockNote(note.id); setShowMobileMore(false); }}>立即锁定</button>
+                        <button className="w-full text-left px-3 py-3 text-sm" onClick={() => { setLockModalMode('unlock'); setIsLockModalOpen(true); setShowMobileMore(false); }}>解除密码</button>
+                      </>
+                    )}
+                    <button className="w-full text-left px-3 py-3 text-sm" onClick={() => { onGenerateMindMap && onGenerateMindMap(editor?.getText() || ''); setShowMobileMore(false); }}>思维导图</button>
+                    <button className="w-full text-left px-3 py-3 text-sm" onClick={() => { onCloneNote && onCloneNote(note.id); setShowMobileMore(false); }}>复制副本</button>
+                    <button className="w-full text-left px-3 py-3 text-sm" onClick={() => { setShowExportMenu(true); setShowMobileMore(false); }}>导出</button>
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+          {!isMobile && (
+          <>
           {!note.is_locked ? (
             <button
               onClick={() => { setLockModalMode('lock'); setIsLockModalOpen(true); }}
@@ -707,8 +759,32 @@ function EditorCore({
               </div>
             )}
           </div>
+          </>
+          )}
         </div>
       </div>
+      {isMobile && showExportMenu && (
+        <div className="fixed inset-0 z-[80] bg-black/40" onClick={() => setShowExportMenu(false)}>
+          <div className="absolute bottom-0 left-0 right-0 bg-white dark:bg-[#1C1C1E] rounded-t-2xl p-3 pb-8" onClick={(e) => e.stopPropagation()}>
+            <div className="text-center text-sm font-semibold py-2">导出笔记</div>
+            {[
+              ['Word (.docx)', `/api/notes/${note.id}/export/docx`],
+              ['Markdown', `/api/notes/${note.id}/export/md`],
+              ['HTML', `/api/notes/${note.id}/export/html`],
+              ['纯文本', `/api/notes/${note.id}/export/txt`]
+            ].map(([label, href]) => (
+              <button
+                key={label}
+                type="button"
+                className="w-full text-left px-4 py-3.5 text-[16px] rounded-xl active:bg-gray-100 dark:active:bg-gray-800"
+                onClick={() => { window.location.href = href; setShowExportMenu(false); }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* 导出成功提示浮条 */}
       {exportSuccessTip && (
@@ -729,14 +805,14 @@ function EditorCore({
       )}
 
       {/* 笔记标题与标签栏 */}
-      <div className="px-8 pt-6 pb-2 shrink-0 space-y-3 bg-mac-editor dark:bg-mac-editorDark">
+      <div className={`${isMobile ? 'px-4 pt-4 pb-2' : 'px-8 pt-6 pb-2'} shrink-0 space-y-3 bg-mac-editor dark:bg-mac-editorDark`}>
         <input
           type="text"
           value={title}
           onChange={handleTitleChange}
           placeholder="无标题笔记"
           readOnly={isPreviewMode}
-          className="w-full text-2xl font-bold bg-transparent text-gray-900 dark:text-white placeholder-gray-300 dark:placeholder-gray-600 focus:outline-none tracking-tight"
+          className={`w-full font-bold bg-transparent text-gray-900 dark:text-white placeholder-gray-300 dark:placeholder-gray-600 focus:outline-none tracking-tight ${isMobile ? 'text-[22px]' : 'text-2xl'}`}
         />
 
         {/* 标签栏与 AI 快捷算子 */}
@@ -767,7 +843,7 @@ function EditorCore({
             </div>
 
             {/* AI 快捷操作卡片 */}
-            <div className="flex items-center space-x-1 relative group">
+            <div className={`flex items-center space-x-1 relative group ${isMobile ? 'overflow-x-auto no-scrollbar pb-1 -mx-1 px-1' : ''}`}>
               <button
                 onClick={() => handleRunAIAction('continue')}
                 disabled={isAIAnalyzing}
@@ -880,7 +956,7 @@ function EditorCore({
 
       {/* 富文本所见即所得工具条 */}
       {editor && !editor.isDestroyed && !isPreviewMode && (
-        <div className="px-8 py-1.5 flex items-center space-x-1 border-b border-gray-100 dark:border-gray-800 text-gray-500 dark:text-gray-400 text-xs shrink-0 bg-gray-50/50 dark:bg-gray-900/20">
+        <div className={`${isMobile ? 'px-3 py-1 overflow-x-auto no-scrollbar min-h-11' : 'px-8 py-1.5'} flex items-center space-x-1 border-b border-gray-100 dark:border-gray-800 text-gray-500 dark:text-gray-400 text-xs shrink-0 bg-gray-50/50 dark:bg-gray-900/20`}>
           <button
             onClick={() => runEditorChain(chain => chain.toggleBold())}
             className={`p-1.5 rounded hover:bg-gray-200 dark:hover:bg-gray-700 ${isFormatActive('bold') ? 'bg-gray-200 dark:bg-gray-700 text-blue-500 font-bold' : ''}`}
@@ -1220,7 +1296,7 @@ function EditorCore({
 }
 
 // 🌟 锁定屏组件
-function LockScreen({ note, onVerifyPassword }) {
+function LockScreen({ note, onVerifyPassword, onBack, layout }) {
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
@@ -1241,8 +1317,15 @@ function LockScreen({ note, onVerifyPassword }) {
   };
 
   return (
-    <div className="flex-1 flex flex-col items-center justify-center bg-mac-editor dark:bg-mac-editorDark select-none">
-      <div className="bg-white dark:bg-gray-800 rounded-2xl shadow-sm border border-gray-100 dark:border-gray-700 p-8 max-w-sm w-full text-center space-y-6">
+    <div className="flex-1 flex flex-col items-center justify-center bg-mac-editor dark:bg-mac-editorDark select-none h-full relative">
+      {layout === 'mobile' && onBack && (
+        <div className="absolute top-0 left-0 right-0 h-12 flex items-center px-1">
+          <button type="button" onClick={onBack} className="p-2 min-w-[44px] min-h-[44px]" aria-label="返回">
+            <ChevronLeft className="w-6 h-6 text-[#0A84FF]" />
+          </button>
+        </div>
+      )}
+      <div className="bg-white dark:bg-gray-800 rounded-2xl shadow-sm border border-gray-100 dark:border-gray-700 p-8 max-w-sm w-full text-center space-y-6 mx-4">
         <div className="w-16 h-16 bg-amber-100 dark:bg-amber-900/30 rounded-full flex items-center justify-center mx-auto mb-2">
           <Lock className="w-8 h-8 text-amber-500" />
         </div>
@@ -1293,10 +1376,10 @@ function LockScreen({ note, onVerifyPassword }) {
 // 🌟 导出外层组件：无笔记时纯展示 EmptyEditor，有笔记时独立 key 隔离渲染
 export default function Editor(props) {
   if (!props.note) {
-    return <EmptyEditor />;
+    return <EmptyEditor layout={props.layout} onBack={props.onBack} />;
   }
   if (props.note.is_locked && !props.isUnlocked) {
-    return <LockScreen note={props.note} onVerifyPassword={props.onVerifyPassword} />;
+    return <LockScreen note={props.note} onVerifyPassword={props.onVerifyPassword} layout={props.layout} onBack={props.onBack} />;
   }
   return <EditorCore key={props.note.id} {...props} />;
 }

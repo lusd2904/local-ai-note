@@ -27,7 +27,7 @@ export default function EmbeddedWebAIView({
   return (
     <div className="flex flex-col h-full w-full bg-white dark:bg-gray-900">
       {/* 顶部操作栏 */}
-      <div className="flex items-center justify-between px-4 py-2 border-b border-gray-200 dark:border-gray-800 shrink-0 bg-gray-50/50 dark:bg-gray-900/50 z-10">
+      <div className="embedded-ai-header flex items-center justify-between px-4 py-2 border-b border-gray-200 dark:border-gray-800 shrink-0 bg-gray-50/50 dark:bg-gray-900/50 z-10">
         <div className="flex items-center space-x-3">
           {iconSrc ? (
             <img src={iconSrc} alt={title} className="w-5 h-5 rounded object-contain shrink-0 shadow-xs" />

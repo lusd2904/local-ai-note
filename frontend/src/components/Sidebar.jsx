@@ -235,7 +235,9 @@ export default function Sidebar({
   onOpenSyncModal,
   onOpenGraphModal,
   onOpenHeatmapModal,
-  onBatchImport
+  onBatchImport,
+  variant = 'desktop',
+  onNavigate
 }) {
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [modalParentId, setModalParentId] = useState('');
@@ -253,6 +255,11 @@ export default function Sidebar({
   const [aiSectionExpanded, setAiSectionExpanded] = useState(true);
 
   const notebookTree = buildTree(notebooks || []);
+  const isSheet = variant === 'sheet';
+  const notifyNav = () => { if (typeof onNavigate === 'function') onNavigate(); };
+  const goView = (view) => { onSelectView(view); notifyNav(); };
+  const goNotebook = (id) => { onSelectNotebook(id); notifyNav(); };
+  const goDatabase = (id) => { onSelectDatabase(id); notifyNav(); };
 
   // 打开创建分类弹窗
   const handleOpenCreateModal = (defaultParentId = null) => {
@@ -282,7 +289,7 @@ export default function Sidebar({
     setDbModalIcon('📊');
   };
 
-  if (collapsed) {
+  if (collapsed && !isSheet) {
     return (
       <aside className="w-14 bg-mac-sidebar dark:bg-mac-sidebarDark border-r border-mac-border dark:border-mac-borderDark flex flex-col h-screen select-none shrink-0">
         <div style={{ WebkitAppRegion: 'drag' }} className="h-12 shrink-0" />
@@ -308,8 +315,11 @@ export default function Sidebar({
   }
 
   return (
-    <aside className="w-64 bg-mac-sidebar dark:bg-mac-sidebarDark border-r border-mac-border dark:border-mac-borderDark flex flex-col h-screen select-none shrink-0 transition-colors">
-      {/* 顶部 macOS 原生交通灯预留拖拽区域 */}
+    <aside className={isSheet
+      ? 'w-full h-full bg-transparent flex flex-col select-none'
+      : 'w-64 bg-mac-sidebar dark:bg-mac-sidebarDark border-r border-mac-border dark:border-mac-borderDark flex flex-col h-screen select-none shrink-0 transition-colors'
+    }>
+      {!isSheet && (
       <div 
         style={{ WebkitAppRegion: 'drag' }}
         className="h-12 border-b border-mac-border/50 dark:border-mac-borderDark/50 shrink-0 cursor-default flex items-center justify-end px-2"
@@ -324,12 +334,13 @@ export default function Sidebar({
           <PanelLeftClose className="w-4 h-4" />
         </button>
       </div>
+      )}
 
       {/* 导航菜单 */}
       <div className="flex-1 overflow-y-auto px-2 py-3 space-y-1">
         {/* 全部笔记 */}
         <button
-          onClick={() => onSelectView('all')}
+          onClick={() => goView('all')}
           style={{ WebkitAppRegion: 'no-drag' }}
           className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm font-medium transition-all ${
             currentView === 'all' && !currentNotebookId
@@ -348,7 +359,7 @@ export default function Sidebar({
 
         {/* ⚡️ 闪念速记流 (Memo Stream) */}
         <button
-          onClick={() => onSelectView('memos')}
+          onClick={() => goView('memos')}
           style={{ WebkitAppRegion: 'no-drag' }}
           className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm font-medium transition-all ${
             currentView === 'memos'
@@ -369,7 +380,7 @@ export default function Sidebar({
 
         {/* 🕸️ 知识关系图谱 */}
         <button
-          onClick={onOpenGraphModal}
+          onClick={() => { onOpenGraphModal(); notifyNav(); }}
           style={{ WebkitAppRegion: 'no-drag' }}
           className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm font-medium transition-all text-gray-700 dark:text-gray-300 hover:bg-blue-500/10 hover:text-blue-600 dark:hover:text-blue-400"
         >
@@ -384,7 +395,7 @@ export default function Sidebar({
 
         {/* 🎙️ 语音录音工坊 */}
         <button
-          onClick={() => onSelectView('audio_studio')}
+          onClick={() => goView('audio_studio')}
           style={{ WebkitAppRegion: 'no-drag' }}
           className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm font-medium transition-all ${
             currentView === 'audio_studio'
@@ -405,7 +416,7 @@ export default function Sidebar({
 
         {/* 我的收藏 */}
         <button
-          onClick={() => onSelectView('starred')}
+          onClick={() => goView('starred')}
           style={{ WebkitAppRegion: 'no-drag' }}
           className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm font-medium transition-all ${
             currentView === 'starred'
@@ -424,7 +435,7 @@ export default function Sidebar({
 
         {/* 废纸篓 */}
         <button
-          onClick={() => onSelectView('trash')}
+          onClick={() => goView('trash')}
           style={{ WebkitAppRegion: 'no-drag' }}
           className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm font-medium transition-all ${
             currentView === 'trash'
@@ -456,7 +467,7 @@ export default function Sidebar({
         {aiSectionExpanded && (
           <div className="space-y-0.5 pl-3">
             <button
-              onClick={() => onSelectView('ai_consultation')}
+              onClick={() => goView('ai_consultation')}
               style={{ WebkitAppRegion: 'no-drag' }}
               className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all ${
                 currentView === 'ai_consultation'
@@ -470,7 +481,7 @@ export default function Sidebar({
               </div>
             </button>
             <button
-              onClick={() => onSelectView('ai_doubao')}
+              onClick={() => goView('ai_doubao')}
               style={{ WebkitAppRegion: 'no-drag' }}
               className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all ${
                 currentView === 'ai_doubao'
@@ -484,7 +495,7 @@ export default function Sidebar({
               </div>
             </button>
             <button
-              onClick={() => onSelectView('ai_deepseek')}
+              onClick={() => goView('ai_deepseek')}
               style={{ WebkitAppRegion: 'no-drag' }}
               className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all ${
                 currentView === 'ai_deepseek'
@@ -498,7 +509,7 @@ export default function Sidebar({
               </div>
             </button>
             <button
-              onClick={() => onSelectView('ai_kimi')}
+              onClick={() => goView('ai_kimi')}
               style={{ WebkitAppRegion: 'no-drag' }}
               className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all ${
                 currentView === 'ai_kimi'
@@ -512,7 +523,7 @@ export default function Sidebar({
               </div>
             </button>
             <button
-              onClick={() => onSelectView('ai_grok')}
+              onClick={() => goView('ai_grok')}
               style={{ WebkitAppRegion: 'no-drag' }}
               className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all ${
                 currentView === 'ai_grok'
@@ -526,7 +537,7 @@ export default function Sidebar({
               </div>
             </button>
             <button
-              onClick={() => onSelectView('ai_gemini')}
+              onClick={() => goView('ai_gemini')}
               style={{ WebkitAppRegion: 'no-drag' }}
               className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all ${
                 currentView === 'ai_gemini'
@@ -578,7 +589,7 @@ export default function Sidebar({
                 return (
                   <div
                     key={db.id}
-                    onClick={() => onSelectDatabase(db.id)}
+                    onClick={() => goDatabase(db.id)}
                     style={{ WebkitAppRegion: 'no-drag' }}
                     className={`w-full group flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all cursor-pointer ${
                       isSelected
@@ -657,7 +668,7 @@ export default function Sidebar({
                   level={0}
                   currentView={currentView}
                   currentNotebookId={currentNotebookId}
-                  onSelectNotebook={onSelectNotebook}
+                  onSelectNotebook={goNotebook}
                   onOpenCreateModal={handleOpenCreateModal}
                   onUpdateNotebook={onUpdateNotebook}
                   onDeleteNotebook={onDeleteNotebook}
@@ -812,9 +823,9 @@ export default function Sidebar({
       {/* 底部系统状态与设置 */}
       <div className="p-3 border-t border-mac-border/50 dark:border-mac-borderDark/50 flex items-center justify-between bg-gray-50/50 dark:bg-gray-900/30">
         <button
-          onClick={onOpenSettings}
+          onClick={() => { onOpenSettings(); notifyNav(); }}
           style={{ WebkitAppRegion: 'no-drag' }}
-          className="flex items-center space-x-2 text-xs font-medium text-gray-600 dark:text-gray-400 hover:text-blue-500 dark:hover:text-blue-400 transition"
+          className="flex items-center space-x-2 text-xs font-medium text-gray-600 dark:text-gray-400 hover:text-blue-500 dark:hover:text-blue-400 transition min-h-[44px]"
         >
           <Settings className="w-4 h-4" />
           <span>设置</span>
@@ -847,7 +858,7 @@ export default function Sidebar({
 
           {/* 创作打卡热力图快捷入口 */}
           <button
-            onClick={onOpenHeatmapModal}
+            onClick={() => { onOpenHeatmapModal(); notifyNav(); }}
             style={{ WebkitAppRegion: 'no-drag' }}
             className="p-1.5 text-gray-500 hover:text-emerald-500 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 rounded-md transition"
             title="365 天知识产出打卡热力图"
@@ -857,7 +868,7 @@ export default function Sidebar({
 
           {/* 多端同步快捷入口 */}
           <button
-            onClick={onOpenSyncModal}
+            onClick={() => { onOpenSyncModal(); notifyNav(); }}
             style={{ WebkitAppRegion: 'no-drag' }}
             className="p-1.5 text-gray-500 hover:text-blue-500 hover:bg-gray-200 dark:hover:bg-gray-700 rounded-md transition"
             title="多端局域网双向同步与配对"

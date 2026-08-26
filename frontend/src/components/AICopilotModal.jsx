@@ -98,7 +98,7 @@ export default function AICopilotModal({
   };
 
   return (
-    <aside className="w-96 bg-white dark:bg-gray-800 border-l border-mac-border dark:border-mac-borderDark flex flex-col h-screen select-none shadow-2xl z-30 animate-in slide-in-from-right duration-200">
+    <aside className="ai-copilot-panel w-96 bg-white dark:bg-gray-800 border-l border-mac-border dark:border-mac-borderDark flex flex-col h-screen select-none shadow-2xl z-30 animate-in slide-in-from-right duration-200">
       {/* 顶部标题栏 */}
       <div className="h-11 px-4 border-b border-mac-border dark:border-mac-borderDark flex items-center justify-between bg-gray-50/80 dark:bg-gray-900/80 backdrop-blur">
         <div className="flex items-center space-x-2">

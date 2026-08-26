@@ -15,6 +15,8 @@ import ErrorBoundary from './components/ErrorBoundary';
 import AIConsultationView from './components/AIConsultationView';
 import EmbeddedWebAIView from './components/EmbeddedWebAIView';
 import CommandPalette from './components/CommandPalette';
+import MobileShell, { MobileAIHub } from './components/mobile/MobileShell';
+import { useIsPhone } from './hooks/useIsPhone';
 import { 
   getNotebooks, createNotebook, updateNotebook, deleteNotebook,
   getNotes, getNote, getNoteStats, createNote, updateNote, deleteNote, restoreNote, emptyTrash,
@@ -27,6 +29,11 @@ import { loadPref, savePref } from './utils/persist';
 import { requestNotifyPermission } from './utils/notify';
 
 export default function App() {
+  const isPhone = useIsPhone();
+  const isPhoneRef = useRef(false);
+  isPhoneRef.current = isPhone;
+  const [mobilePane, setMobilePane] = useState('list');
+
   // 核心数据状态
   const [notebooks, setNotebooks] = useState([]);
   const [notes, setNotes] = useState([]);
@@ -256,13 +263,19 @@ export default function App() {
         const restoreId = !didRestoreRef.current ? restoreNoteIdRef.current : null;
         didRestoreRef.current = true;
         const currentId = currentNoteRef.current?.id;
-        if (restoreId && safeNoteList.some(n => n.id === restoreId)) {
+        if (isPhoneRef.current) {
+          if (currentId && !safeNoteList.some(n => n.id === currentId)) {
+            setCurrentNote(null);
+            setMobilePane('list');
+          }
+        } else if (restoreId && safeNoteList.some(n => n.id === restoreId)) {
           if (currentId !== restoreId) handleSelectNote(restoreId);
         } else if (!currentId || !safeNoteList.some(n => n.id === currentId)) {
           handleSelectNote(safeNoteList[0].id);
         }
       } else if (currentNoteRef.current) {
         setCurrentNote(null);
+        if (isPhoneRef.current) setMobilePane('list');
       }
 
       try {
@@ -286,11 +299,13 @@ export default function App() {
   const handleSelectView = (view) => {
     setCurrentView(view);
     setCurrentNotebookId(null);
+    if (isPhoneRef.current && view !== 'database') setMobilePane('list');
   };
 
   const handleSelectNotebook = (nbId) => {
     setCurrentView('notebook');
     setCurrentNotebookId(nbId);
+    if (isPhoneRef.current) setMobilePane('list');
   };
 
   // 笔记本 CRUD (支持多级目录与递归删除)
@@ -350,6 +365,10 @@ export default function App() {
       }
       const fullNote = await getNote(id);
       setCurrentNote(fullNote);
+      if (isPhoneRef.current) {
+        setMobilePane('editor');
+        if (!window.history.state?.editor) window.history.pushState({ editor: true }, '');
+      }
     } catch (err) {
       console.error('Failed to get note details:', err);
     }
@@ -365,6 +384,10 @@ export default function App() {
       });
       await fetchNotes();
       setCurrentNote(newNote);
+      if (isPhoneRef.current) {
+        setMobilePane('editor');
+        if (!window.history.state?.editor) window.history.pushState({ editor: true }, '');
+      }
     } catch (err) {
       alert('新建笔记失败: ' + err.message);
     }
@@ -626,132 +649,134 @@ export default function App() {
     return '📚 全部笔记';
   };
 
-  return (
-    <ErrorBoundary>
-      <div className="flex h-screen w-screen overflow-hidden bg-white dark:bg-gray-900 text-gray-900 dark:text-gray-100">
-        {/* 1. 左侧分类与导航栏 */}
-        <Sidebar
-          collapsed={sidebarCollapsed}
-          onToggleCollapsed={() => setSidebarCollapsed(v => !v)}
-          onDropNote={handleMoveNoteToNotebook}
-          notebooks={notebooks}
-          currentView={currentView}
-          currentNotebookId={currentNotebookId}
-          onSelectView={handleSelectView}
-          onSelectNotebook={handleSelectNotebook}
-          onCreateNotebook={handleCreateNotebook}
-          onUpdateNotebook={handleUpdateNotebook}
-          onDeleteNotebook={handleDeleteNotebook}
-          onOpenSettings={() => setIsSettingsOpen(true)}
-          darkMode={darkMode}
-          onToggleDarkMode={() => setDarkMode(v => !v)}
-          totalNotesCount={totalCount}
-          trashNotesCount={trashCount}
-          starredNotesCount={starredCount}
-          audioRecordsCount={audioRecords.length}
-          memosCount={memos.length}
-          databases={databases}
-          currentDatabaseId={currentDatabaseId}
-          onSelectDatabase={(dbId) => {
-            setCurrentDatabaseId(dbId);
-            setCurrentNotebookId(null);
-            setCurrentView('database');
-          }}
-          onCreateDatabase={handleCreateDatabase}
-          onDeleteDatabase={handleDeleteDatabase}
-          onOpenSyncModal={() => setIsSyncModalOpen(true)}
-          onOpenGraphModal={() => setIsGraphModalOpen(true)}
-          onOpenHeatmapModal={() => setIsHeatmapModalOpen(true)}
-          onBatchImport={handleBatchImport}
-        />
+  const sidebarProps = {
+    collapsed: sidebarCollapsed,
+    onToggleCollapsed: () => setSidebarCollapsed(v => !v),
+    onDropNote: handleMoveNoteToNotebook,
+    notebooks,
+    currentView,
+    currentNotebookId,
+    onSelectView: handleSelectView,
+    onSelectNotebook: handleSelectNotebook,
+    onCreateNotebook: handleCreateNotebook,
+    onUpdateNotebook: handleUpdateNotebook,
+    onDeleteNotebook: handleDeleteNotebook,
+    onOpenSettings: () => setIsSettingsOpen(true),
+    darkMode,
+    onToggleDarkMode: () => setDarkMode(v => !v),
+    totalNotesCount: totalCount,
+    trashNotesCount: trashCount,
+    starredNotesCount: starredCount,
+    audioRecordsCount: audioRecords.length,
+    memosCount: memos.length,
+    databases,
+    currentDatabaseId,
+    onSelectDatabase: (dbId) => {
+      setCurrentDatabaseId(dbId);
+      setCurrentNotebookId(null);
+      setCurrentView('database');
+    },
+    onCreateDatabase: handleCreateDatabase,
+    onDeleteDatabase: handleDeleteDatabase,
+    onOpenSyncModal: () => setIsSyncModalOpen(true),
+    onOpenGraphModal: () => setIsGraphModalOpen(true),
+    onOpenHeatmapModal: () => setIsHeatmapModalOpen(true),
+    onBatchImport: handleBatchImport
+  };
 
-        {/* 2. 主区域：根据当前视图切换显示 笔记列表+编辑器 或 多维数据表 或 闪念速记流 或 录音工坊 或 AI 视图 */}
-        {currentView === 'database' && currentDatabaseId ? (
-          <DatabaseContainer
-            databaseId={currentDatabaseId}
-            onDatabaseDeleted={handleDatabaseDeleted}
-          />
-        ) : currentView === 'memos' ? (
-          <MemoStreamView
-            onNavigateToNote={async (noteId) => {
-              await fetchNotes();
-              setCurrentView('all');
-              handleSelectNote(noteId);
-            }}
-          />
-        ) : currentView === 'audio_studio' ? (
-          <AudioStudio
-            onNoteCreated={async (noteId) => {
-              await fetchNotes();
-              setCurrentView('all');
-              handleSelectNote(noteId);
-            }}
-          />
-        ) : currentView === 'ai_consultation' ? (
-          <AIConsultationView onSaveToNote={async (title, content) => {
-            try {
-              const newNote = await createNote({
-                title: title,
-                content: content,
-                content_json: '',
-                notebook_id: null
-              });
-              await fetchNotes();
-              setCurrentView('all');
-              handleSelectNote(newNote.id);
-            } catch (err) {
-              alert('保存笔记失败: ' + err.message);
-            }
-          }} />
-        ) : currentView === 'ai_doubao' ? (
-          <EmbeddedWebAIView key="doubao" title="豆包" url="https://www.doubao.com/chat/" iconSrc="/icons/doubao.svg" />
-        ) : currentView === 'ai_deepseek' ? (
-          <EmbeddedWebAIView key="deepseek" title="DeepSeek" url="https://chat.deepseek.com/" iconSrc="/icons/deepseek.svg" />
-        ) : currentView === 'ai_kimi' ? (
-          <EmbeddedWebAIView key="kimi" title="Kimi" url="https://kimi.moonshot.cn/" iconSrc="/icons/kimi.svg" />
-        ) : currentView === 'ai_grok' ? (
-          <EmbeddedWebAIView key="grok" title="Grok" url="https://grok.com/" iconSrc="/icons/grok.svg" />
-        ) : currentView === 'ai_gemini' ? (
-          <EmbeddedWebAIView key="gemini" title="Gemini" url="https://gemini.google.com/" iconSrc="/icons/gemini.svg" />
-        ) : (
-          <>
-            {/* 中间笔记卡片列表 */}
-            <NoteList
-              notes={notes}
-              selectedNoteId={currentNote?.id}
-              onSelectNote={handleSelectNote}
-              onCreateNote={handleCreateNote}
-              onToggleStar={handleToggleStar}
-              onDeleteNote={handleDeleteNote}
-              onRestoreNote={handleRestoreNote}
-              onEmptyTrash={handleEmptyTrash}
-              onBatchImport={handleBatchImport}
-              isTrashView={currentView === 'trash'}
-              searchKeyword={searchInput}
-              onSearchChange={setSearchInput}
-              currentViewTitle={getCurrentViewTitle()}
-            />
+  const noteList = (
+    <NoteList
+      notes={notes}
+      selectedNoteId={currentNote?.id}
+      onSelectNote={handleSelectNote}
+      onCreateNote={handleCreateNote}
+      onToggleStar={handleToggleStar}
+      onDeleteNote={handleDeleteNote}
+      onRestoreNote={handleRestoreNote}
+      onEmptyTrash={handleEmptyTrash}
+      onBatchImport={handleBatchImport}
+      isTrashView={currentView === 'trash'}
+      searchKeyword={searchInput}
+      onSearchChange={setSearchInput}
+      currentViewTitle={getCurrentViewTitle()}
+      layout={isPhone ? 'mobile' : 'desktop'}
+    />
+  );
 
-            {/* 右侧主工作区编辑器 */}
-            <Editor
-              note={currentNote}
-              allNotes={notes}
-              notebooks={notebooks}
-              onSelectNote={handleSelectNote}
-              onUpdateNote={handleUpdateNote}
-              onOpenAIChat={() => setIsAIChatOpen(true)}
-              onGenerateMindMap={handleOpenMindMap}
-              isUnlocked={currentNote ? unlockedNoteIds.includes(currentNote.id) : false}
-              onVerifyPassword={handleVerifyNotePassword}
-              onLockNote={handleLockNote}
-              onUnlockNote={handleUnlockNote}
-              onRelockNote={handleRelockNote}
-              onCloneNote={handleCloneNote}
-            />
-          </>
-        )}
+  const editor = (
+    <Editor
+      note={currentNote}
+      allNotes={notes}
+      notebooks={notebooks}
+      onSelectNote={handleSelectNote}
+      onUpdateNote={handleUpdateNote}
+      onOpenAIChat={() => setIsAIChatOpen(true)}
+      onGenerateMindMap={handleOpenMindMap}
+      isUnlocked={currentNote ? unlockedNoteIds.includes(currentNote.id) : false}
+      onVerifyPassword={handleVerifyNotePassword}
+      onLockNote={handleLockNote}
+      onUnlockNote={handleUnlockNote}
+      onRelockNote={handleRelockNote}
+      onCloneNote={handleCloneNote}
+      layout={isPhone ? 'mobile' : 'desktop'}
+      onBack={() => setMobilePane('list')}
+    />
+  );
 
-        {/* 3. AI Copilot 侧边栏助手 */}
+  const specialWorkspace =
+    currentView === 'database' && currentDatabaseId ? (
+      <DatabaseContainer
+        databaseId={currentDatabaseId}
+        onDatabaseDeleted={handleDatabaseDeleted}
+      />
+    ) : currentView === 'memos' ? (
+      <MemoStreamView
+        onNavigateToNote={async (noteId) => {
+          await fetchNotes();
+          setCurrentView('all');
+          handleSelectNote(noteId);
+        }}
+      />
+    ) : currentView === 'audio_studio' ? (
+      <AudioStudio
+        onNoteCreated={async (noteId) => {
+          await fetchNotes();
+          setCurrentView('all');
+          handleSelectNote(noteId);
+        }}
+      />
+    ) : currentView === 'ai_hub' ? (
+      <MobileAIHub onSelect={setCurrentView} />
+    ) : currentView === 'ai_consultation' ? (
+      <AIConsultationView onSaveToNote={async (title, content) => {
+        try {
+          const newNote = await createNote({
+            title: title,
+            content: content,
+            content_json: '',
+            notebook_id: null
+          });
+          await fetchNotes();
+          setCurrentView('all');
+          handleSelectNote(newNote.id);
+        } catch (err) {
+          alert('保存笔记失败: ' + err.message);
+        }
+      }} />
+    ) : currentView === 'ai_doubao' ? (
+      <EmbeddedWebAIView key="doubao" title="豆包" url="https://www.doubao.com/chat/" iconSrc="/icons/doubao.svg" />
+    ) : currentView === 'ai_deepseek' ? (
+      <EmbeddedWebAIView key="deepseek" title="DeepSeek" url="https://chat.deepseek.com/" iconSrc="/icons/deepseek.svg" />
+    ) : currentView === 'ai_kimi' ? (
+      <EmbeddedWebAIView key="kimi" title="Kimi" url="https://kimi.moonshot.cn/" iconSrc="/icons/kimi.svg" />
+    ) : currentView === 'ai_grok' ? (
+      <EmbeddedWebAIView key="grok" title="Grok" url="https://grok.com/" iconSrc="/icons/grok.svg" />
+    ) : currentView === 'ai_gemini' ? (
+      <EmbeddedWebAIView key="gemini" title="Gemini" url="https://gemini.google.com/" iconSrc="/icons/gemini.svg" />
+    ) : null;
+
+  const overlays = (
+    <>
         <AICopilotModal
           isOpen={isAIChatOpen}
           onClose={() => setIsAIChatOpen(false)}
@@ -820,7 +845,40 @@ export default function App() {
             </div>
           </div>
         )}
-      </div>
+    </>
+  );
+
+  const phoneBody = specialWorkspace || (mobilePane === 'editor' ? editor : noteList);
+  const desktopBody = specialWorkspace || (
+    <>
+      {noteList}
+      {editor}
+    </>
+  );
+
+  return (
+    <ErrorBoundary>
+      {isPhone ? (
+        <>
+          <MobileShell
+            currentView={currentView}
+            onSelectView={handleSelectView}
+            mobilePane={mobilePane}
+            setMobilePane={setMobilePane}
+            showEditor={mobilePane === 'editor' && !specialWorkspace}
+            sidebarProps={sidebarProps}
+          >
+            {phoneBody}
+          </MobileShell>
+          {overlays}
+        </>
+      ) : (
+        <div className="flex h-screen w-screen overflow-hidden bg-white dark:bg-gray-900 text-gray-900 dark:text-gray-100">
+          <Sidebar {...sidebarProps} />
+          {desktopBody}
+          {overlays}
+        </div>
+      )}
     </ErrorBoundary>
   );
 }

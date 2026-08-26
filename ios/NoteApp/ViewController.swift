@@ -1,6 +1,5 @@
 import UIKit
 import WebKit
-import AVFoundation
 
 final class WeakScriptMessageDelegate: NSObject, WKScriptMessageHandler {
     weak var delegate: WKScriptMessageHandler?
@@ -30,7 +29,6 @@ class ViewController: UIViewController, WKUIDelegate, WKNavigationDelegate, WKSc
         setupStatusLabel()
         setupWebView()
         loadLocalApp()
-        requestPermissions()
     }
 
     override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
@@ -66,6 +64,11 @@ class ViewController: UIViewController, WKUIDelegate, WKNavigationDelegate, WKSc
 
         let contentController = WKUserContentController()
         contentController.add(WeakScriptMessageDelegate(delegate: self), name: "iosNativeSync")
+        let platformJS = """
+        window.__NOTE_PLATFORM = 'ios';
+        document.documentElement.classList.add('phone-ui');
+        """
+        contentController.addUserScript(WKUserScript(source: platformJS, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         config.userContentController = contentController
 
         webView = WKWebView(frame: .zero, configuration: config)
@@ -79,6 +82,7 @@ class ViewController: UIViewController, WKUIDelegate, WKNavigationDelegate, WKSc
             webView.isInspectable = true
         }
         webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.allowsBackForwardNavigationGestures = true
 
         view.insertSubview(webView, at: 0)
         NSLayoutConstraint.activate([
@@ -131,12 +135,6 @@ class ViewController: UIViewController, WKUIDelegate, WKNavigationDelegate, WKSc
         NSLog("[NoteApp] file fallback %@", index.path)
         showStatus("正在使用 file:// 回退加载…")
         webView.loadFileURL(index, allowingReadAccessTo: root)
-    }
-
-    private func requestPermissions() {
-        AVAudioSession.sharedInstance().requestRecordPermission { granted in
-            NSLog("[NoteApp] microphone granted=%@", granted ? "YES" : "NO")
-        }
     }
 
     private func showStatus(_ text: String) {
@@ -211,6 +209,16 @@ class ViewController: UIViewController, WKUIDelegate, WKNavigationDelegate, WKSc
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
         decisionHandler(.allow)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+        initiatedByFrame frame: WKFrameInfo,
+        type: WKMediaCaptureType,
+        decisionHandler: @escaping (WKPermissionDecision) -> Void
+    ) {
+        decisionHandler(.grant)
     }
 
     deinit {

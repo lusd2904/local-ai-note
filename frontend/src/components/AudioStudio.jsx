@@ -286,7 +286,7 @@ export default function AudioStudio({ onNoteCreated }) {
   }
 
   return (
-    <div className="flex-1 bg-gray-50 dark:bg-gray-900 flex h-screen overflow-hidden">
+    <div className="audio-studio-root flex-1 bg-gray-50 dark:bg-gray-900 flex h-screen overflow-hidden">
       {/* 左侧：录音列表与控制面板 */}
       <div className="w-80 border-r border-mac-border dark:border-mac-borderDark bg-white dark:bg-gray-800 flex flex-col shrink-0">
         {/* 顶部录音/上传操作区 */}
@@ -560,7 +560,7 @@ export default function AudioStudio({ onNoteCreated }) {
           </div>
         </div>
       ) : (
-        <div className="flex-1 flex flex-col items-center justify-center text-gray-400">
+        <div className="audio-studio-empty flex-1 flex flex-col items-center justify-center text-gray-400">
           <p className="text-xs">请从左侧选择一条录音查看分析，或点击开始录音</p>
         </div>
       )}

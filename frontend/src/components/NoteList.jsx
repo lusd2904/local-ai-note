@@ -17,7 +17,8 @@ export default function NoteList({
   isTrashView = false,
   searchKeyword = '',
   onSearchChange,
-  currentViewTitle = '全部笔记'
+  currentViewTitle = '全部笔记',
+  layout = 'desktop'
 }) {
   const fileInputRef = React.useRef(null);
 
@@ -60,16 +61,26 @@ export default function NoteList({
     return [];
   };
 
+  const isMobile = layout === 'mobile';
+
   return (
-    <section className="w-80 bg-mac-list dark:bg-mac-listDark border-r border-mac-border dark:border-mac-borderDark flex flex-col h-screen select-none shrink-0 transition-colors">
-      {/* 列表顶部工具条 (支持拖动窗口) */}
+    <section className={isMobile
+      ? 'w-full h-full bg-[#F2F2F7] dark:bg-black flex flex-col select-none'
+      : 'w-80 bg-mac-list dark:bg-mac-listDark border-r border-mac-border dark:border-mac-borderDark flex flex-col h-screen select-none shrink-0 transition-colors'
+    }>
       <div 
-        style={{ WebkitAppRegion: 'drag' }}
-        className="p-3 border-b border-mac-border dark:border-mac-borderDark space-y-2 cursor-default shrink-0"
+        style={{ WebkitAppRegion: isMobile ? 'no-drag' : 'drag' }}
+        className={isMobile
+          ? 'px-4 pt-2 pb-3 space-y-3 cursor-default shrink-0 bg-[#F2F2F7] dark:bg-black'
+          : 'p-3 border-b border-mac-border dark:border-mac-borderDark space-y-2 cursor-default shrink-0'
+        }
       >
         <div className="flex items-center justify-between">
-          <h2 className="text-base font-bold text-gray-800 dark:text-gray-100 truncate">
-            {currentViewTitle}
+          <h2 className={isMobile
+            ? 'text-[28px] font-bold tracking-tight text-gray-900 dark:text-white truncate'
+            : 'text-base font-bold text-gray-800 dark:text-gray-100 truncate'
+          }>
+            {currentViewTitle.replace(/^[^\w\u4e00-\u9fa5]+/, '')}
           </h2>
           <div className="flex items-center space-x-1.5" style={{ WebkitAppRegion: 'no-drag' }}>
             {!isTrashView ? (
@@ -78,11 +89,14 @@ export default function NoteList({
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
                   style={{ WebkitAppRegion: 'no-drag' }}
-                  className="flex items-center space-x-1 px-2.5 py-1 bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 active:scale-95 text-gray-700 dark:text-gray-200 rounded-md text-xs font-medium transition-all cursor-pointer shadow-2xs"
+                  className={isMobile
+                    ? 'flex items-center justify-center w-11 h-11 rounded-full bg-white dark:bg-[#1C1C1E] text-indigo-500'
+                    : 'flex items-center space-x-1 px-2.5 py-1 bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 active:scale-95 text-gray-700 dark:text-gray-200 rounded-md text-xs font-medium transition-all cursor-pointer shadow-2xs'
+                  }
                   title="批量导入本地 Markdown / TXT 笔记"
                 >
-                  <Upload className="w-3.5 h-3.5 text-indigo-500" />
-                  <span>导入</span>
+                  <Upload className={isMobile ? 'w-5 h-5' : 'w-3.5 h-3.5 text-indigo-500'} />
+                  {!isMobile && <span>导入</span>}
                 </button>
                 <input
                   ref={fileInputRef}
@@ -101,11 +115,14 @@ export default function NoteList({
                 <button
                   onClick={onCreateNote}
                   style={{ WebkitAppRegion: 'no-drag' }}
-                  className="flex items-center space-x-1 px-2.5 py-1 bg-blue-500 hover:bg-blue-600 active:scale-95 text-white rounded-md text-xs font-semibold shadow-xs transition-all cursor-pointer"
+                  className={isMobile
+                    ? 'flex items-center justify-center w-11 h-11 rounded-full bg-[#0A84FF] text-white active:scale-95'
+                    : 'flex items-center space-x-1 px-2.5 py-1 bg-blue-500 hover:bg-blue-600 active:scale-95 text-white rounded-md text-xs font-semibold shadow-xs transition-all cursor-pointer'
+                  }
                   title="新建笔记"
                 >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>新建</span>
+                  <Plus className={isMobile ? 'w-5 h-5' : 'w-3.5 h-3.5'} />
+                  {!isMobile && <span>新建</span>}
                 </button>
               </>
             ) : (
@@ -124,30 +141,36 @@ export default function NoteList({
 
         {/* 搜索框 */}
         <div className="relative" style={{ WebkitAppRegion: 'no-drag' }}>
-          <Search className="w-3.5 h-3.5 text-gray-400 absolute left-2.5 top-2.5" />
+          <Search className={`text-gray-400 absolute ${isMobile ? 'w-4 h-4 left-3.5 top-3.5' : 'w-3.5 h-3.5 left-2.5 top-2.5'}`} />
           <input
             id="note-search-input"
-            type="text"
-            placeholder="搜索笔记标题与内容... (⌘F)"
+            type="search"
+            inputMode="search"
+            placeholder={isMobile ? '搜索笔记' : '搜索笔记标题与内容... (⌘F)'}
             value={searchKeyword}
             onChange={(e) => onSearchChange(e.target.value)}
-            className="w-full bg-gray-100 dark:bg-gray-800 text-gray-800 dark:text-gray-200 text-xs pl-8 pr-3 py-1.5 rounded-lg border border-transparent focus:border-blue-400 focus:bg-white dark:focus:bg-gray-900 focus:outline-none transition"
+            className={isMobile
+              ? 'w-full bg-white dark:bg-[#1C1C1E] text-gray-900 dark:text-gray-100 text-base pl-10 pr-4 py-2.5 rounded-xl border-0 focus:outline-none'
+              : 'w-full bg-gray-100 dark:bg-gray-800 text-gray-800 dark:text-gray-200 text-xs pl-8 pr-3 py-1.5 rounded-lg border border-transparent focus:border-blue-400 focus:bg-white dark:focus:bg-gray-900 focus:outline-none transition'
+            }
           />
         </div>
       </div>
 
-      {/* 笔记卡片列表 */}
-      <div className="flex-1 overflow-y-auto divide-y divide-gray-100 dark:divide-gray-800/60">
+      <div className={isMobile
+        ? 'flex-1 overflow-y-auto px-4 pb-4'
+        : 'flex-1 overflow-y-auto divide-y divide-gray-100 dark:divide-gray-800/60'
+      }>
         {sortedNotes.length === 0 ? (
-          <div className="p-8 text-center text-gray-400 dark:text-gray-500 text-xs space-y-2">
+          <div className={`p-8 text-center text-gray-400 dark:text-gray-500 space-y-2 ${isMobile ? 'text-sm' : 'text-xs'}`}>
             <FileText className="w-8 h-8 mx-auto opacity-40" />
             <p>{isTrashView ? '废纸篓空空如也' : '暂无笔记内容'}</p>
             {!isTrashView && (
               <button
                 onClick={onCreateNote}
-                className="text-blue-500 hover:underline inline-block mt-1"
+                className="text-[#0A84FF] font-medium inline-block mt-1 min-h-[44px]"
               >
-                + 点击新建第一篇笔记
+                新建第一篇笔记
               </button>
             )}
           </div>
@@ -159,22 +182,27 @@ export default function NoteList({
             return (
               <div
                 key={note.id}
-                draggable={!isTrashView && !note.is_database}
+                draggable={!isMobile && !isTrashView && !note.is_database}
                 onDragStart={(e) => {
                   if (note.is_database) return;
                   e.dataTransfer.setData('application/x-note-id', note.id);
                   e.dataTransfer.effectAllowed = 'move';
                 }}
                 onClick={() => onSelectNote(note.id)}
-                className={`p-3 cursor-pointer transition-all relative group ${
-                  isSelected
-                    ? 'bg-blue-50 dark:bg-blue-950/40 border-l-4 border-blue-500'
-                    : 'hover:bg-gray-50 dark:hover:bg-gray-800/50'
-                }`}
+                className={isMobile
+                  ? `relative mb-2 rounded-2xl bg-white dark:bg-[#1C1C1E] p-4 active:scale-[0.99] transition ${isSelected ? 'ring-2 ring-[#0A84FF]/30' : ''}`
+                  : `p-3 cursor-pointer transition-all relative group ${
+                      isSelected
+                        ? 'bg-blue-50 dark:bg-blue-950/40 border-l-4 border-blue-500'
+                        : 'hover:bg-gray-50 dark:hover:bg-gray-800/50'
+                    }`
+                }
               >
                 <div className="flex items-start justify-between gap-2 mb-1">
-                  <h3 className={`text-sm font-semibold truncate flex-1 flex items-center gap-1 ${
-                    isSelected ? 'text-blue-600 dark:text-blue-400' : 'text-gray-800 dark:text-gray-200'
+                  <h3 className={`font-semibold truncate flex-1 flex items-center gap-1 ${
+                    isMobile ? 'text-[17px]' : 'text-sm'
+                  } ${
+                    isSelected && !isMobile ? 'text-blue-600 dark:text-blue-400' : 'text-gray-800 dark:text-gray-200'
                   }`}>
                     {note.is_locked && <Lock className="w-3 h-3 text-amber-500 shrink-0" />}
                     {note.title || '无标题笔记'}
@@ -206,7 +234,7 @@ export default function NoteList({
                   </div>
                 </div>
 
-                <p className="text-xs text-gray-500 dark:text-gray-400 line-clamp-2 leading-relaxed mb-2 font-normal">
+                <p className={`${isMobile ? 'text-[15px]' : 'text-xs'} text-gray-500 dark:text-gray-400 line-clamp-2 leading-relaxed mb-2 font-normal`}>
                   {note.is_locked ? (
                     <span className="text-amber-600 dark:text-amber-400 font-medium flex items-center space-x-1">
                       <span>🔒 此重要笔记已设置密码锁定保护</span>
@@ -236,7 +264,7 @@ export default function NoteList({
                   )}
                 </div>
 
-                <div className="absolute right-2 bottom-2 hidden group-hover:flex items-center space-x-1" style={{ WebkitAppRegion: 'no-drag' }}>
+                <div className={`absolute right-2 bottom-2 items-center space-x-1 ${isMobile ? 'flex' : 'hidden group-hover:flex'}`} style={{ WebkitAppRegion: 'no-drag' }}>
                   {!isTrashView ? (
                     <button
                       onClick={(e) => {
