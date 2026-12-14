@@ -20,6 +20,7 @@ import {
 import { uploadImage, streamAIAnalyze, getNoteBacklinks, exportNoteFile } from '../api/client';
 import LockModal from './LockModal';
 import { tiptapJsonToMarkdown, makeSummary } from '../utils/markdown';
+import { createNoteSaveQueue } from '../utils/noteSaveQueue';
 
 function escapeHtml(value) {
   return String(value ?? '')
@@ -299,6 +300,7 @@ function EditorCore({
   const [isAIAnalyzing, setIsAIAnalyzing] = useState(false);
   const [aiActionTip, setAiActionTip] = useState('');
   const [exportSuccessTip, setExportSuccessTip] = useState(false);
+  const [saveStatus, setSaveStatus] = useState('saved');
 
   // 🌟 当外部切换笔记或更新标签时保持内部 tags 状态同步
   useEffect(() => {
@@ -322,6 +324,7 @@ function EditorCore({
   const editorRef = useRef(null);
   const onUpdateNoteRef = useRef(onUpdateNote);
   const lastSavedJsonRef = useRef('');
+  const saveQueueRef = useRef(null);
   const allowSaveRef = useRef(false);
   const aiAbortRef = useRef(null);
   const aiTipTimerRef = useRef(null);
@@ -330,6 +333,13 @@ function EditorCore({
   noteIdRef.current = note?.id;
   onUpdateNoteRef.current = onUpdateNote;
   unlockTokenRef.current = unlockToken;
+  if (!saveQueueRef.current) {
+    saveQueueRef.current = createNoteSaveQueue(
+      (id, patch) => onUpdateNoteRef.current(id, patch),
+      setSaveStatus,
+      note?.content_json || ''
+    );
+  }
 
   const buildPayloadFromEditor = (ed) => {
     if (!ed || ed.isDestroyed) return null;
@@ -342,11 +352,19 @@ function EditorCore({
     };
   };
 
+  const persistPatch = (id, patch) => {
+    if (!id || !onUpdateNoteRef.current) return Promise.resolve(false);
+    return saveQueueRef.current.enqueue(id, patch).then((saved) => {
+      if (saved && patch.content_json !== undefined) lastSavedJsonRef.current = patch.content_json;
+      return saved;
+    });
+  };
+
   const persistPayload = (payload, id = noteIdRef.current) => {
-    if (!payload || !id || !onUpdateNoteRef.current) return Promise.resolve();
-    if (payload.content_json === lastSavedJsonRef.current) return Promise.resolve();
-    lastSavedJsonRef.current = payload.content_json;
-    return onUpdateNoteRef.current(id, payload);
+    if (!id || !onUpdateNoteRef.current) return Promise.resolve(false);
+    // 编辑器尚未创建时没有可保存的内容，不应视为保存失败
+    if (!payload) return Promise.resolve(true);
+    return persistPatch(id, payload);
   };
 
   const flushSave = (id = noteIdRef.current) => {
@@ -361,24 +379,57 @@ function EditorCore({
     const tasks = [];
     if (pendingTitleRef.current != null && id && onUpdateNoteRef.current) {
       const title = pendingTitleRef.current;
-      pendingTitleRef.current = null;
-      tasks.push(onUpdateNoteRef.current(id, { title }));
+      tasks.push(persistPatch(id, { title }).then((saved) => {
+        if (saved && pendingTitleRef.current === title) pendingTitleRef.current = null;
+        return saved;
+      }));
     }
     if (allowSaveRef.current) {
       tasks.push(persistPayload(buildPayloadFromEditor(editorRef.current), id));
     }
-    return Promise.all(tasks);
+    return Promise.all(tasks).then((results) => results.every(Boolean));
+  };
+
+  // 手机端返回前先等保存完成；失败则留在编辑器，保留错误提示与重试入口
+  const [isLeaving, setIsLeaving] = useState(false);
+  const handleBack = async () => {
+    if (!onBack || isLeaving) return;
+    setIsLeaving(true);
+    // 保存期间禁止继续输入，避免新内容只能依赖卸载时未等待的保存
+    const ed = editorRef.current;
+    const wasEditable = !!ed && !ed.isDestroyed && ed.isEditable;
+    if (wasEditable) ed.setEditable(false, false);
+    let saved = false;
+    try {
+      saved = await flushSave();
+      // 再保存一次，覆盖等待期间标题等仍可编辑处的改动（内容未变时直接复用结果）
+      if (saved) saved = await flushSave();
+    } catch (err) {
+      saved = false;
+    } finally {
+      if (wasEditable && !ed.isDestroyed) ed.setEditable(true, false);
+      setIsLeaving(false);
+    }
+    if (saved) onBack();
+    else setSaveStatus('error');
   };
 
   useEffect(() => {
     const activeId = note?.id;
-    allowSaveRef.current = false;
-    lastSavedJsonRef.current = note?.content_json || '';
+    allowSaveRef.current = true;
+    saveQueueRef.current.setInitialContent(lastSavedJsonRef.current || note?.content_json || '');
+    setSaveStatus('saved');
     const flushActive = () => flushSave(activeId);
     window.__noteFlushSave = flushActive;
-    const readyTimer = setTimeout(() => { allowSaveRef.current = true; }, 400);
+    const saveInBackground = () => { void flushActive(); };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') saveInBackground();
+    };
+    window.addEventListener('pagehide', saveInBackground);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
-      clearTimeout(readyTimer);
+      window.removeEventListener('pagehide', saveInBackground);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       flushActive();
       aiAbortRef.current?.abort();
       if (aiTipTimerRef.current) clearTimeout(aiTipTimerRef.current);
@@ -489,6 +540,7 @@ function EditorCore({
     onCreate: ({ editor: ed }) => {
       editorRef.current = ed;
       lastSavedJsonRef.current = JSON.stringify(ed.getJSON());
+      saveQueueRef.current.setInitialContent(lastSavedJsonRef.current);
     },
     onUpdate: ({ editor: ed, transaction }) => {
       if (!allowSaveRef.current) return;
@@ -496,11 +548,10 @@ function EditorCore({
       const activeId = noteIdRef.current;
       if (!activeId || !ed || ed.isDestroyed) return;
       editorRef.current = ed;
-      const payload = buildPayloadFromEditor(ed);
-      if (!payload || payload.content_json === lastSavedJsonRef.current) return;
       if (contentSaveTimeoutRef.current) clearTimeout(contentSaveTimeoutRef.current);
       contentSaveTimeoutRef.current = setTimeout(() => {
-        if (noteIdRef.current === activeId) persistPayload(payload, activeId);
+        contentSaveTimeoutRef.current = null;
+        if (noteIdRef.current === activeId) persistPayload(buildPayloadFromEditor(ed), activeId);
       }, 800);
     }
   }, [note?.id]);
@@ -562,8 +613,9 @@ function EditorCore({
       titleSaveTimeoutRef.current = null;
       if (pendingTitleRef.current == null || !activeId || !onUpdateNoteRef.current) return;
       const title = pendingTitleRef.current;
-      pendingTitleRef.current = null;
-      onUpdateNoteRef.current(activeId, { title });
+      persistPatch(activeId, { title }).then((saved) => {
+        if (saved && pendingTitleRef.current === title) pendingTitleRef.current = null;
+      });
     }, 600);
   };
 
@@ -572,7 +624,7 @@ function EditorCore({
     const newNbId = e.target.value || null;
     setNotebookId(newNbId);
     if (note && onUpdateNote) {
-      onUpdateNote(note.id, { notebook_id: newNbId });
+      persistPatch(note.id, { notebook_id: newNbId });
     }
   };
 
@@ -584,7 +636,7 @@ function EditorCore({
       if (!tags.includes(tagText)) {
         const updatedTags = [...tags, tagText];
         setTags(updatedTags);
-        if (note && onUpdateNote) onUpdateNote(note.id, { tags: updatedTags });
+        if (note && onUpdateNote) persistPatch(note.id, { tags: updatedTags });
       }
       setNewTagInput('');
     }
@@ -593,7 +645,7 @@ function EditorCore({
   const handleRemoveTag = (tagToRemove) => {
     const updatedTags = tags.filter(t => t !== tagToRemove);
     setTags(updatedTags);
-    if (note && onUpdateNote) onUpdateNote(note.id, { tags: updatedTags });
+    if (note && onUpdateNote) persistPatch(note.id, { tags: updatedTags });
   };
 
   // 手动点击上传图片
@@ -680,7 +732,7 @@ function EditorCore({
               const currentTags = getInitialTags();
               const merged = Array.from(new Set([...currentTags, ...parsed]));
               setTags(merged);
-              if (onUpdateNoteRef.current) onUpdateNoteRef.current(activeId, { tags: merged });
+              if (onUpdateNoteRef.current) persistPatch(activeId, { tags: merged });
               showAiResultTip(`已提炼并关联 ${parsed.length} 个新标签：${parsed.join('、')}`);
             } else {
               showAiResultTip('未能从 AI 返回结果中解析出标签，正文未改动');
@@ -714,10 +766,7 @@ function EditorCore({
             }
             live.chain().focus('end').insertContent(`<blockquote><p><strong>AI 核心要点总结</strong></p>${summaryHtml}</blockquote>`).run();
             const payload = buildPayloadFromEditor(live);
-            if (payload && onUpdateNoteRef.current) {
-              onUpdateNoteRef.current(activeId, { ...payload, summary: resText.replace(/<[^>]+>/g, '').slice(0, 150) });
-              lastSavedJsonRef.current = payload.content_json;
-            }
+            if (payload) persistPayload({ ...payload, summary: resText.replace(/<[^>]+>/g, '').slice(0, 150) }, activeId);
             showAiResultTip('AI 摘要已追加到文末');
             return;
           }
@@ -753,6 +802,7 @@ function EditorCore({
     if (!note) return;
     setShowExportMenu(false);
     try {
+      if (!await flushSave()) throw new Error('笔记尚未保存成功，请重试保存后导出');
       await exportNoteFile(note.id, format, unlockTokenRef.current);
       setExportSuccessTip(format);
       setTimeout(() => setExportSuccessTip(false), 4000);
@@ -770,6 +820,7 @@ function EditorCore({
   };
 
   const handleLockModalConfirm = async (password) => {
+    if (!await flushSave()) throw new Error('笔记尚未保存成功，请重试保存后更改密码锁定');
     if (lockModalMode === 'lock') {
       await onLockNote(note.id, password);
     } else {
@@ -785,7 +836,7 @@ function EditorCore({
       >
         <div className="flex items-center space-x-1 text-xs text-gray-500 min-w-0 flex-1" style={{ WebkitAppRegion: 'no-drag' }}>
           {isMobile && onBack && (
-            <button type="button" onClick={onBack} className="p-2 min-w-[44px] min-h-[44px] -ml-1" aria-label="返回列表">
+            <button type="button" onClick={handleBack} disabled={isLeaving} className="p-2 min-w-[44px] min-h-[44px] -ml-1 disabled:opacity-50" aria-label="返回列表">
               <ChevronLeft className="w-6 h-6 text-[#0A84FF]" />
             </button>
           )}
@@ -963,6 +1014,20 @@ function EditorCore({
           )}
         </div>
       </div>
+      {saveStatus !== 'saved' && (
+        <div className={
+          saveStatus === 'error'
+            ? 'bg-red-50 dark:bg-red-950/50 text-red-700 dark:text-red-300 text-xs px-4 py-1.5 flex items-center justify-between border-b border-red-200 dark:border-red-800'
+            : 'bg-gray-50 dark:bg-gray-900 text-gray-500 text-xs px-4 py-1.5 border-b border-gray-200 dark:border-gray-800'
+        } role="status" aria-live="polite">
+          <span>{saveStatus === 'error' ? '自动保存失败，当前编辑仍保留在本页。' : '正在保存…'}</span>
+          {saveStatus === 'error' && (
+            <button type="button" onClick={() => { void flushSave(); }} className="font-semibold underline underline-offset-2">
+              重试保存
+            </button>
+          )}
+        </div>
+      )}
       {isMobile && showExportMenu && (
         <div className="fixed inset-0 z-[80] bg-black/40" onClick={() => setShowExportMenu(false)}>
           <div className="absolute bottom-0 left-0 right-0 bg-white dark:bg-[#1C1C1E] rounded-t-2xl p-3 pb-8" onClick={(e) => e.stopPropagation()}>

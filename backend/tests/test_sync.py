@@ -112,6 +112,39 @@ def test_locked_note_sync_redaction_and_write_protection(client, db):
     assert db.get(Note, nid).title == 'private'
 
 
+def test_redacted_locked_client_does_not_erase_unlocked_server_note(client, db):
+    token = paired_token(client)
+    nid = client.post('/api/notes', json={
+        'title': 'keep content', 'content': 'server copy', 'content_json': '{"doc":"server copy"}',
+        'summary': 'server summary', 'tags': ['keep']
+    }).json()['id']
+    response = client.post('/api/sync/two-way', json={'token': token, 'notes': [{
+        'id': nid, 'is_locked': True, 'title': 'keep content', 'content': '',
+        'content_json': '', 'summary': '', 'tags': [], 'is_trashed': True, 'is_starred': True,
+        'updated_at': '2099-01-01T00:00:00Z'
+    }]})
+    assert response.status_code == 200, response.text
+    db.expire_all()
+    note = db.get(Note, nid)
+    assert note.content == 'server copy'
+    assert note.content_json == '{"doc":"server copy"}'
+    assert note.summary == 'server summary'
+    assert note.tags == '["keep"]'
+    # Redacted metadata must not be applied either (it would re-apply on every sync).
+    assert not note.is_trashed and not note.is_starred
+
+    # The far-future redacted timestamp must not make later real edits look stale.
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc).isoformat()
+    response = client.post('/api/sync/two-way', json={'token': token, 'notes': [{
+        'id': nid, 'is_locked': False, 'title': 'edited later', 'content': 'newer copy', 'updated_at': now
+    }]})
+    assert response.status_code == 200, response.text
+    db.expire_all()
+    assert db.get(Note, nid).content == 'newer copy'
+
+
+
 def test_sync_memo_limit_and_authentication(client):
     token = paired_token(client)
     assert client.post('/api/sync/two-way', json={'token': token, 'memos': [{'id': str(i)} for i in range(501)]}).status_code == 400

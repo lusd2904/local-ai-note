@@ -57,6 +57,7 @@ export default function App() {
   const currentNoteRef = useRef(null);
   currentNoteRef.current = currentNote;
   const notesReqSeqRef = useRef(0);
+  const noteDetailReqSeqRef = useRef(0);
   const archiveCountRef = useRef(0);
   const statsNeedArchiveRef = useRef(true);
   const unlockTokensRef = useRef({});
@@ -295,6 +296,8 @@ export default function App() {
         const currentId = currentNoteRef.current?.id;
         if (isPhoneRef.current) {
           if (currentId && !safeNoteList.some(n => n.id === currentId)) {
+            if (typeof window.__noteFlushSave === 'function' && await window.__noteFlushSave() === false) return;
+            if (seq !== notesReqSeqRef.current) return;
             setCurrentNote(null);
             setMobilePane('list');
           }
@@ -304,6 +307,8 @@ export default function App() {
           handleSelectNote(safeNoteList[0].id);
         }
       } else if (currentNoteRef.current) {
+        if (typeof window.__noteFlushSave === 'function' && await window.__noteFlushSave() === false) return;
+        if (seq !== notesReqSeqRef.current) return;
         setCurrentNote(null);
         if (isPhoneRef.current) setMobilePane('list');
       }
@@ -330,13 +335,15 @@ export default function App() {
   };
 
   // 视图与笔记本切换
-  const handleSelectView = (view) => {
+  const handleSelectView = async (view) => {
+    if (typeof window.__noteFlushSave === 'function' && await window.__noteFlushSave() === false) return;
     setCurrentView(view);
     setCurrentNotebookId(null);
     if (isPhoneRef.current && view !== 'database') setMobilePane('list');
   };
 
-  const handleSelectNotebook = (nbId) => {
+  const handleSelectNotebook = async (nbId) => {
+    if (typeof window.__noteFlushSave === 'function' && await window.__noteFlushSave() === false) return;
     setCurrentView('notebook');
     setCurrentNotebookId(nbId);
     if (isPhoneRef.current) setMobilePane('list');
@@ -385,14 +392,20 @@ export default function App() {
 
   // 笔记 CRUD
   const handleSelectNote = async (id) => {
+    const seq = ++noteDetailReqSeqRef.current;
     try {
       const alreadyOpen = currentNoteRef.current?.id === id && currentNoteRef.current?.content_json;
       if (alreadyOpen) return;
       if (currentNoteRef.current?.id && currentNoteRef.current.id !== id) {
         if (typeof window.__noteFlushSave === 'function') {
-          await window.__noteFlushSave();
+          const saved = await window.__noteFlushSave();
+          if (saved === false) {
+            alert('笔记保存失败，已保留当前编辑内容。请重试保存后再切换笔记。');
+            return;
+          }
         }
       }
+      if (seq !== noteDetailReqSeqRef.current) return;
       if (unlockedNotesCache[id]) {
         setCurrentNote(unlockedNotesCache[id]);
         if (isPhoneRef.current) {
@@ -402,6 +415,7 @@ export default function App() {
         return;
       }
       const fullNote = await getNote(id);
+      if (seq !== noteDetailReqSeqRef.current) return;
       setCurrentNote(fullNote);
       if (isPhoneRef.current) {
         setMobilePane('editor');
@@ -414,6 +428,11 @@ export default function App() {
 
   const handleCreateNote = async () => {
     try {
+      if (typeof window.__noteFlushSave === 'function' && await window.__noteFlushSave() === false) {
+        alert('笔记保存失败，请重试保存后再新建笔记。');
+        return;
+      }
+      ++noteDetailReqSeqRef.current;
       const newNote = await createNote({
         title: '无标题笔记',
         content: '',
@@ -476,6 +495,8 @@ export default function App() {
         return {
           ...prev,
           title: data.title !== undefined ? updated.title : prev.title,
+          content: data.content !== undefined ? updated.content : prev.content,
+          content_json: data.content_json !== undefined ? updated.content_json : prev.content_json,
           tags: data.tags !== undefined ? updated.tags : prev.tags,
           notebook_id: data.notebook_id !== undefined ? updated.notebook_id : prev.notebook_id,
           is_starred: data.is_starred !== undefined ? updated.is_starred : prev.is_starred,
@@ -489,8 +510,10 @@ export default function App() {
         }
         return prev;
       });
+      return updated;
     } catch (err) {
       if (!showProtectedError(err)) console.error('Failed to auto-save note:', err);
+      return false;
     }
   };
 
@@ -501,7 +524,8 @@ export default function App() {
 
   const handleToggleStar = async (id, isStarred) => {
     try {
-      await handleUpdateNote(id, { is_starred: isStarred });
+      const updated = await handleUpdateNote(id, { is_starred: isStarred });
+      if (!updated) return;
       setStarredCount(prev => isStarred ? prev + 1 : prev - 1);
     } catch (err) {
       console.error('Failed to toggle star:', err);
@@ -593,6 +617,7 @@ export default function App() {
   };
 
   const handleRelockNote = async (noteId) => {
+    if (typeof window.__noteFlushSave === 'function' && await window.__noteFlushSave() === false) return;
     const token = unlockTokensRef.current[noteId];
     forgetUnlockToken(noteId);
     try {
@@ -837,6 +862,7 @@ export default function App() {
       />
     ) : currentView === 'audio_studio' ? (
       <AudioStudio
+        unlockTokens={unlockTokens}
         onNoteCreated={async (noteId) => {
           await fetchNotes();
           setCurrentView('all');

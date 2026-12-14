@@ -1,7 +1,7 @@
 from datetime import datetime
 from sqlalchemy import event
 from app.database import engine
-from app.models import Database, DatabaseRow, Notebook
+from app.models import Database, DatabaseRow, Notebook, Note, AudioRecord
 from app.routers.notebooks import get_all_descendant_ids
 from app.routers import databases
 
@@ -78,3 +78,53 @@ def test_dynamic_sample_dates(monkeypatch):
             return datetime(2035, 1, 2)
     monkeypatch.setattr(databases, 'datetime', Clock)
     assert all(x['properties']['col_date'] == '2035-01-02' for x in databases.default_sample_rows())
+
+
+def test_note_list_reads_previews_without_loading_full_editor_documents(client, db):
+    note = Note(title='large document', content='正文🙂' * 10000, content_json='large-json' * 10000)
+    other = Note(title='other')
+    db.add_all([note, other])
+    db.flush()
+    db.add_all([
+        AudioRecord(note_id=note.id, file_name='one.wav', file_path='/unused/one.wav'),
+        AudioRecord(note_id=note.id, file_name='two.wav', file_path='/unused/two.wav'),
+        AudioRecord(note_id=other.id, file_name='other.wav', file_path='/unused/other.wav'),
+    ])
+    note.tags = '{"invalid":"tags"}'
+    db.commit()
+    statements = []
+    def count(*args):
+        statements.append(args[2])
+    event.listen(engine, 'before_cursor_execute', count)
+    try:
+        response = client.get('/api/notes', params={'keyword': 'large document'})
+    finally:
+        event.remove(engine, 'before_cursor_execute', count)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert len(result) == 1
+    assert result[0]['content'] == ('正文🙂' * 10000)[:240]
+    assert result[0]['content_length'] == 30000
+    assert result[0]['audio_count'] == 2
+    assert result[0]['content_json'] == '' and result[0]['tags'] == []
+    assert len(statements) == 2
+    assert all('notes.content_json' not in statement for statement in statements)
+
+
+def test_note_stats_use_one_aggregate_query(client, db):
+    db.query(Note).delete()
+    db.add_all([
+        Note(title='active', is_starred=False), Note(title='starred', is_starred=True),
+        Note(title='trashed star', is_starred=True, is_trashed=True),
+    ])
+    db.commit()
+    statements = []
+    def count(*args):
+        statements.append(args[2])
+    event.listen(engine, 'before_cursor_execute', count)
+    try:
+        response = client.get('/api/notes/stats')
+    finally:
+        event.remove(engine, 'before_cursor_execute', count)
+    assert response.json() == {'total': 2, 'trash': 1, 'starred': 1}
+    assert len(statements) == 1

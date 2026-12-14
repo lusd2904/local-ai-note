@@ -37,16 +37,38 @@ export const restoreNote = (id) => api.post(`/notes/${id}/restore`).then(res => 
 export const emptyTrash = () => api.delete('/notes/trash/empty').then(res => res.data);
 
 // 录音与音频工坊
-export const getAudioRecords = (noteId = null) => api.get('/audio', { params: { note_id: noteId } }).then(res => res.data);
-export const getAudioRecord = (id) => api.get(`/audio/${id}`).then(res => res.data);
+// unlockTokens: { [noteId]: token } —— 让已解锁的锁定笔记的录音在列表中可见
+function audioListHeaders(unlockTokens) {
+  const pairs = Object.entries(unlockTokens || {})
+    .filter(([noteId, token]) => noteId && token)
+    .map(([noteId, token]) => `${noteId}:${token}`);
+  return pairs.length ? { 'X-Note-Unlock-Tokens': pairs.join(',') } : {};
+}
+export const getAudioRecords = (noteId = null, unlockTokens = {}) => api.get('/audio', {
+  params: { note_id: noteId },
+  headers: audioListHeaders(unlockTokens)
+}).then(res => res.data);
+export const getAudioRecord = (id, unlockToken) => api.get(`/audio/${id}`, {
+  headers: noteUnlockHeaders(unlockToken)
+}).then(res => res.data);
+// <audio> 无法携带请求头，锁定录音需带令牌取回后用 blob 地址播放
+export const fetchAudioBlobUrl = (fileUrl, unlockToken) => axios.get(fileUrl, {
+  responseType: 'blob',
+  headers: noteUnlockHeaders(unlockToken)
+}).then(res => URL.createObjectURL(res.data));
 export const uploadAudio = (formData) => api.post('/audio/upload', formData, {
   headers: { 'Content-Type': 'multipart/form-data' }
 }).then(res => res.data);
-export const processAudio = (id) => api.post(`/audio/${id}/process`).then(res => res.data);
-export const convertAudioToNote = (id, notebookId = null) => api.post(`/audio/${id}/convert-to-note`, null, {
-  params: { notebook_id: notebookId }
+export const processAudio = (id, unlockToken) => api.post(`/audio/${id}/process`, null, {
+  headers: noteUnlockHeaders(unlockToken)
 }).then(res => res.data);
-export const deleteAudioRecord = (id) => api.delete(`/audio/${id}`).then(res => res.data);
+export const convertAudioToNote = (id, notebookId = null, unlockToken) => api.post(`/audio/${id}/convert-to-note`, null, {
+  params: { notebook_id: notebookId },
+  headers: noteUnlockHeaders(unlockToken)
+}).then(res => res.data);
+export const deleteAudioRecord = (id, unlockToken) => api.delete(`/audio/${id}`, {
+  headers: noteUnlockHeaders(unlockToken)
+}).then(res => res.data);
 
 // AI 分析与设置
 export const analyzeContent = (data) => api.post('/ai/analyze', data).then(res => res.data);

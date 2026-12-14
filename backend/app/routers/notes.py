@@ -7,7 +7,7 @@ import re
 from typing import List, Optional, Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, Query, File, UploadFile, Form, Header, Response
 from sqlalchemy.orm import Session
-from sqlalchemy import or_, and_, desc, func
+from sqlalchemy import or_, and_, desc, func, case
 from ..database import get_db
 from ..models import Note, Notebook, AudioRecord, Database
 from ..schemas import (
@@ -181,10 +181,18 @@ def get_notes(
             )
         )
 
-    notes = query.order_by(desc(Note.updated_at)).all()
+    # Lists only need a short preview. Keep large rich-text JSON and complete
+    # bodies in SQLite until the user opens an individual note.
+    notes = query.with_entities(
+        Note.id, Note.title, Note.notebook_id, Note.summary, Note.tags,
+        Note.is_starred, Note.is_trashed, Note.is_locked, Note.created_at, Note.updated_at,
+        func.substr(func.coalesce(Note.content, ''), 1, 240).label('preview_content'),
+        func.coalesce(func.length(Note.content), 0).label('content_length'),
+    ).order_by(desc(Note.updated_at), Note.id).all()
 
     audio_counts = dict(
         db.query(AudioRecord.note_id, func.count(AudioRecord.id))
+        .filter(AudioRecord.note_id.in_(query.with_entities(Note.id).scalar_subquery()))
         .group_by(AudioRecord.note_id)
         .all()
     )
@@ -196,12 +204,13 @@ def get_notes(
             tags_list = json.loads(n.tags) if n.tags else []
         except Exception:
             tags_list = []
+        if not isinstance(tags_list, list):
+            tags_list = []
 
         if tag and (not isinstance(tags_list, list) or tag not in tags_list):
             continue
         is_locked = bool(n.is_locked)
-        full_content = n.content or ""
-        preview = "" if is_locked else (n.summary or full_content[:240])
+        preview = "" if is_locked else (n.summary or n.preview_content)
         note_dict = {
             "id": n.id,
             "title": n.title,
@@ -216,7 +225,7 @@ def get_notes(
             "created_at": n.created_at,
             "updated_at": n.updated_at,
             "audio_count": int(audio_counts.get(n.id) or 0),
-            "content_length": 0 if is_locked else len(full_content),
+            "content_length": 0 if is_locked else n.content_length,
         }
         result.append(note_dict)
     return result
@@ -225,15 +234,12 @@ def get_notes(
 @router.get("/stats", response_model=NoteStatsOut)
 def get_note_stats(db: Session = Depends(get_db)):
     """一次查询返回侧栏计数，避免列表接口被重复打三次。"""
-    total = db.query(func.count(Note.id)).filter(Note.is_trashed == False).scalar() or 0
-    trash = db.query(func.count(Note.id)).filter(Note.is_trashed == True).scalar() or 0
-    starred = (
-        db.query(func.count(Note.id))
-        .filter(Note.is_trashed == False, Note.is_starred == True)
-        .scalar()
-        or 0
-    )
-    return {"total": int(total), "trash": int(trash), "starred": int(starred)}
+    total, trash, starred = db.query(
+        func.sum(case((Note.is_trashed == False, 1), else_=0)),
+        func.sum(case((Note.is_trashed == True, 1), else_=0)),
+        func.sum(case((and_(Note.is_trashed == False, Note.is_starred == True), 1), else_=0)),
+    ).one()
+    return {"total": int(total or 0), "trash": int(trash or 0), "starred": int(starred or 0)}
 
 @router.post("", response_model=NoteOut)
 def create_note(data: NoteCreate, db: Session = Depends(get_db)):

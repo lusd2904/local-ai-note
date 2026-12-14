@@ -7,7 +7,7 @@ import {
 } from 'lucide-react';
 import { 
   getAudioRecords, getAudioRecord, uploadAudio, processAudio, 
-  convertAudioToNote, deleteAudioRecord 
+  convertAudioToNote, deleteAudioRecord, fetchAudioBlobUrl
 } from '../api/client';
 import { notify } from '../utils/notify';
 
@@ -51,7 +51,10 @@ function normalizeMinutes(raw) {
   };
 }
 
-export default function AudioStudio({ onNoteCreated }) {
+export default function AudioStudio({ onNoteCreated, unlockTokens = {} }) {
+  const unlockTokensRef = useRef(unlockTokens);
+  unlockTokensRef.current = unlockTokens;
+  const tokenKey = Object.entries(unlockTokens).map(([k, v]) => `${k}:${v}`).sort().join(',');
   const [records, setRecords] = useState([]);
   const [selectedRecord, setSelectedRecord] = useState(null);
   const [isRecording, setIsRecording] = useState(false);
@@ -78,7 +81,7 @@ export default function AudioStudio({ onNoteCreated }) {
   // 加载录音列表
   const loadRecords = async () => {
     try {
-      const data = await getAudioRecords();
+      const data = await getAudioRecords(null, unlockTokensRef.current);
       const safeData = Array.isArray(data) ? data : [];
       setRecords(safeData);
       if (safeData.length > 0 && !selectedRecord) {
@@ -96,6 +99,51 @@ export default function AudioStudio({ onNoteCreated }) {
       try { track.stop(); } catch (e) { /* 音轨可能已经停止 */ }
     });
     mediaStreamRef.current = null;
+  };
+
+  // 解锁/重新锁定后刷新列表，让已解锁笔记的录音重新可见
+  const tokenKeyMountedRef = useRef(false);
+  useEffect(() => {
+    if (!tokenKeyMountedRef.current) {
+      tokenKeyMountedRef.current = true;
+      return;
+    }
+    loadRecords();
+  }, [tokenKey]);
+
+  // <audio> 无法携带解锁令牌：锁定录音先带令牌取回再用 blob 地址播放
+  const [audioSrc, setAudioSrc] = useState('');
+  useEffect(() => {
+    if (!selectedRecord) {
+      setAudioSrc('');
+      return undefined;
+    }
+    const directUrl = selectedRecord.file_url || `/api/uploads/audio/${selectedRecord.file_path?.split('/').pop()}`;
+    const token = selectedRecord.note_id ? unlockTokensRef.current[selectedRecord.note_id] : '';
+    if (!token) {
+      setAudioSrc(directUrl);
+      return undefined;
+    }
+    let disposed = false;
+    let objectUrl = '';
+    setAudioSrc('');
+    fetchAudioBlobUrl(directUrl, token).then((url) => {
+      if (disposed) {
+        URL.revokeObjectURL(url);
+        return;
+      }
+      objectUrl = url;
+      setAudioSrc(url);
+    }).catch((err) => console.warn('加载锁定录音失败', err));
+    return () => {
+      disposed = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [selectedRecord?.id, selectedRecord?.file_url, selectedRecord?.note_id, tokenKey]);
+
+  const tokenForRecord = (id) => {
+    const owner = [...records, selectedRecord].find((r) => r?.id === id);
+    return owner?.note_id ? unlockTokensRef.current[owner.note_id] : undefined;
   };
 
   useEffect(() => {
@@ -127,7 +175,7 @@ export default function AudioStudio({ onNoteCreated }) {
     const poll = async () => {
       for (const id of ids) {
         try {
-          const updated = await getAudioRecord(id);
+          const updated = await getAudioRecord(id, tokenForRecord(id));
           if (cancelled || !updated) continue;
           const previous = statusMemoryRef.current[id];
           statusMemoryRef.current[id] = updated.status;
@@ -314,7 +362,7 @@ export default function AudioStudio({ onNoteCreated }) {
     setRecords((list) => list.map((item) => (item.id === id ? { ...item, status: 'processing', error_msg: '' } : item)));
     setSelectedRecord((current) => (current?.id === id ? { ...current, status: 'processing', error_msg: '' } : current));
     try {
-      const updated = await processAudio(id);
+      const updated = await processAudio(id, tokenForRecord(id));
       const previous = 'processing';
       statusMemoryRef.current[id] = updated?.status || previous;
       setSelectedRecord(updated);
@@ -331,7 +379,7 @@ export default function AudioStudio({ onNoteCreated }) {
   // 转化为正式笔记
   const handleConvertToNote = async (id) => {
     try {
-      const res = await convertAudioToNote(id);
+      const res = await convertAudioToNote(id, null, tokenForRecord(id));
       alert('🎉 成功将录音与 AI 纪要转化为新笔记！');
       if (onNoteCreated) {
         onNoteCreated(res.note_id);
@@ -345,7 +393,7 @@ export default function AudioStudio({ onNoteCreated }) {
   const handleDelete = async (id) => {
     if (!window.confirm('确定要删除这条录音文件与分析记录吗？物理文件也将被安全移除。')) return;
     try {
-      await deleteAudioRecord(id);
+      await deleteAudioRecord(id, tokenForRecord(id));
       if (selectedRecord?.id === id) {
         setSelectedRecord(null);
       }
@@ -566,7 +614,7 @@ export default function AudioStudio({ onNoteCreated }) {
             {/* 隐藏原生音频播放器 */}
             <audio
               ref={audioPlayerRef}
-              src={selectedRecord.file_url || `/api/uploads/audio/${selectedRecord.file_path?.split('/').pop()}`}
+              src={audioSrc || undefined}
               onTimeUpdate={() => setCurrentTime(audioPlayerRef.current?.currentTime || 0)}
               onLoadedMetadata={() => setDuration(audioPlayerRef.current?.duration || 0)}
               onEnded={() => setIsPlaying(false)}

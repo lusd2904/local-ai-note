@@ -428,20 +428,30 @@ def sync_two_way(data: SyncTwoWayRequest, db: Session = Depends(get_db)):
             inserted_notes += 1
         else:
             updated_notes += 1
-        if not item.is_locked:
+        # A locked client sends a redacted representation with blank content.
+        # Never let that representation erase an unlocked server copy.
+        content_applied = not item.is_locked and not payload.get("is_locked")
+        if content_applied:
             for key in ("title", "content", "content_json", "summary"):
                 if key in payload and payload[key] is not None:
                     setattr(item, key, payload[key])
             if "tags" in payload:
                 item.tags = json_array(payload["tags"])
-        if "notebook_id" in payload:
-            parent = payload.get("notebook_id")
-            item.notebook_id = parent if parent in parents else None
-        for key in ("is_starred", "is_trashed"):
-            if key in payload:
-                setattr(item, key, bool(payload[key]))
+        # Metadata from a redacted payload is equally untrusted: since it does not
+        # advance updated_at, applying it would re-overwrite other devices' changes
+        # on every sync.
+        if content_applied:
+            if "notebook_id" in payload:
+                parent = payload.get("notebook_id")
+                item.notebook_id = parent if parent in parents else None
+            for key in ("is_starred", "is_trashed"):
+                if key in payload:
+                    setattr(item, key, bool(payload[key]))
         # The password and lock state can only change through the password routes.
-        item.updated_at = updated
+        # A redacted payload carried no content, so it must not advance the
+        # content timestamp and shadow a later real edit.
+        if content_applied or not item.updated_at:
+            item.updated_at = updated
         db.flush()
 
     for payload in data.memos:

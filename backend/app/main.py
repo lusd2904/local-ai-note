@@ -107,7 +107,6 @@ app.add_middleware(
 )
 
 # 挂载本地上传的静态音频与图片文件
-app.mount("/api/uploads/audio", StaticFiles(directory=str(AUDIO_DIR)), name="audio_files")
 app.mount("/api/uploads/images", StaticFiles(directory=str(IMAGES_DIR)), name="image_files")
 
 # 注册路由
@@ -116,6 +115,7 @@ app.include_router(notes.router)
 app.include_router(databases.router)
 app.include_router(memos.router)
 app.include_router(audio.router)
+app.include_router(audio.files_router)
 app.include_router(ai.router)
 app.include_router(upload.router)
 app.include_router(sync.router)

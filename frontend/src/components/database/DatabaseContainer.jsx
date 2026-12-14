@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { 
   Plus, Search, Table, Kanban, Download, Trash2, 
   Settings, Check, X, Sparkles, Filter, ArrowUpDown, 
@@ -160,6 +160,18 @@ export default function DatabaseContainer({
     setNewColName('');
   };
 
+  // 过滤数据行（必须在任何提前 return 之前调用 Hook）
+  const filteredRows = useMemo(() => {
+    const rows = database?.rows || [];
+    const kw = searchKeyword.trim().toLowerCase();
+    if (!kw) return rows;
+    return rows.filter(row => {
+      const propsStr = JSON.stringify(row.properties || {}).toLowerCase();
+      const contentStr = (row.content || '').toLowerCase();
+      return propsStr.includes(kw) || contentStr.includes(kw);
+    });
+  }, [database?.rows, searchKeyword]);
+
   if (loading) {
     return (
       <div className="flex-1 flex items-center justify-center bg-white dark:bg-gray-900 text-gray-400">
@@ -177,15 +189,6 @@ export default function DatabaseContainer({
       </div>
     );
   }
-
-  // 过滤数据行
-  const filteredRows = (database.rows || []).filter(row => {
-    if (!searchKeyword.trim()) return true;
-    const kw = searchKeyword.toLowerCase();
-    const propsStr = JSON.stringify(row.properties || {}).toLowerCase();
-    const contentStr = (row.content || '').toLowerCase();
-    return propsStr.includes(kw) || contentStr.includes(kw);
-  });
 
   return (
     <div className="flex-1 flex flex-col h-screen bg-white dark:bg-gray-900 text-gray-900 dark:text-gray-100 overflow-hidden">

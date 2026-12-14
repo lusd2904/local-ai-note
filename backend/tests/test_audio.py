@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 import pytest
 from app.config import AUDIO_DIR, DATA_DIR
-from app.models import AudioRecord
+from app.models import AudioRecord, Note
 from app.database import SessionLocal
 from app.routers import audio
 from app.services import audio_service
@@ -76,3 +76,50 @@ def test_audio_size_type_and_path_safety(client, db, monkeypatch):
     record = AudioRecord(file_name='outside', file_path=str(outside)); db.add(record); db.commit()
     assert client.delete(f'/api/audio/{record.id}').status_code == 200
     assert outside.read_text() == 'keep'
+
+
+def test_locked_note_protects_audio_details_files_and_actions(client, db):
+    nid = client.post('/api/notes', json={'title': 'private audio'}).json()['id']
+    upload = client.post('/api/audio/upload', data={'note_id': nid, 'auto_process': 'false'},
+        files={'file': ('meeting.wav', b'private-audio', 'audio/wav')})
+    assert upload.status_code == 200, upload.text
+    record = upload.json()
+    rid, file_url = record['id'], record['file_url']
+    db.get(AudioRecord, rid).transcription = 'private transcript'
+    db.commit()
+    lock = client.post(f'/api/notes/{nid}/lock', json={'password': 'password'})
+    headers = {'X-Note-Unlock-Token': lock.json()['unlock_token']}
+
+    assert client.get('/api/audio').json() == []
+    assert client.get('/api/audio', params={'note_id': nid}).json() == []
+    assert client.get(f'/api/audio/{rid}').status_code == 403
+    assert client.get(file_url).status_code == 403
+    assert client.post(f'/api/audio/{rid}/process').status_code == 403
+    assert client.post(f'/api/audio/{rid}/convert-to-note').status_code == 403
+    assert client.delete(f'/api/audio/{rid}').status_code == 403
+    assert client.get(f'/api/audio/{rid}', headers=headers).json()['transcription'] == 'private transcript'
+    assert client.get('/api/audio', params={'note_id': nid}, headers=headers).json()[0]['id'] == rid
+    assert client.get(file_url, headers=headers).content == b'private-audio'
+    multi = {'X-Note-Unlock-Tokens': f"other:bogus,{nid}:{headers['X-Note-Unlock-Token']}"}
+    assert [r['id'] for r in client.get('/api/audio', headers=multi).json()] == [rid]
+    assert client.get('/api/audio', headers={'X-Note-Unlock-Tokens': f'{nid}:bogus'}).json() == []
+
+    client.post(f'/api/notes/{nid}/relock', headers=headers)
+    assert client.get(file_url, headers=headers).status_code == 403
+    assert db.get(AudioRecord, rid) is not None
+
+
+def test_audio_file_route_serves_existing_unlocked_record_and_rejects_escape(client, db):
+    path = AUDIO_DIR / 'download.wav'
+    path.write_bytes(b'audio-content')
+    db.add(AudioRecord(file_name=path.name, file_path=str(path), mime_type='audio/wav'))
+    db.commit()
+    response = client.get('/api/uploads/audio/download.wav')
+    assert response.status_code == 200 and response.content == b'audio-content'
+    outside = DATA_DIR / 'outside-audio.wav'
+    outside.write_bytes(b'private')
+    link = AUDIO_DIR / 'link.wav'
+    link.symlink_to(outside)
+    db.add(AudioRecord(file_name='link.wav', file_path=str(link)))
+    db.commit()
+    assert client.get('/api/uploads/audio/link.wav').status_code == 404

@@ -24,13 +24,13 @@ export default function NoteList({
 
   const safeNotes = Array.isArray(notes) ? notes : [];
 
-  const sortedNotes = [...safeNotes].sort((a, b) => {
-    try {
-      return new Date(b.updated_at || 0) - new Date(a.updated_at || 0);
-    } catch (e) {
-      return 0;
-    }
-  });
+  const sortedNotes = React.useMemo(() => {
+    const toTime = (value) => {
+      const time = new Date(value || 0).getTime();
+      return Number.isNaN(time) ? 0 : time;
+    };
+    return [...safeNotes].sort((a, b) => toTime(b.updated_at) - toTime(a.updated_at));
+  }, [safeNotes]);
 
   const formatDate = (dateStr) => {
     if (!dateStr) return '';
