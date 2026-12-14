@@ -6,6 +6,9 @@ export default defineConfig({
   base: './',
   plugins: [react()],
   build: {
+    // mermaid 按需加载的 flowchart-elk（约 1.45 MB）和 mindmap（约 544 kB）图表模块无法再拆分，
+    // 阈值设为 1600 kB，避免这两个文件反复触发提示；其他文件超过这个值时仍会提示。
+    chunkSizeWarningLimit: 1600,
     rollupOptions: {
       output: {
         manualChunks(id) {
