@@ -2,6 +2,15 @@ import React, { useState, useRef, useEffect } from 'react';
 import { Bot, Sparkles, Send, Square, Trash2, FilePlus, Copy, Save, Check } from 'lucide-react';
 import { streamAIChat } from '../api/client';
 import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+
+function resolveConsultationModel(modelId) {
+  if (!modelId) return {};
+  if (modelId.startsWith('claude')) return { provider: 'claude', model_name: modelId };
+  if (modelId.startsWith('ollama')) return { provider: 'ollama', model_name: 'qwen2.5:7b' };
+  if (modelId.startsWith('grok')) return { provider: 'grok', model_name: modelId };
+  return { model_name: modelId };
+}
 
 export default function AIConsultationView({ onSaveToNote }) {
   const [messages, setMessages] = useState([]);
@@ -51,8 +60,14 @@ export default function AIConsultationView({ onSaveToNote }) {
       const chatHistory = messages.map(m => ({ role: m.role, content: m.content }));
       chatHistory.push({ role: 'user', content: text });
 
+      const model = resolveConsultationModel(selectedModel);
       await streamAIChat(
-        { messages: chatHistory },
+        {
+          messages: chatHistory,
+          provider: model.provider,
+          model_name: model.model_name,
+          signal: abortControllerRef.current.signal
+        },
         (chunk) => {
           setMessages(prev => prev.map(m => 
             m.id === assistantId ? { ...m, content: m.content + chunk } : m
@@ -62,6 +77,7 @@ export default function AIConsultationView({ onSaveToNote }) {
           // 流式生成完毕
         },
         (err) => {
+          if (err?.name === 'AbortError' || abortControllerRef.current?.signal?.aborted) return;
           setMessages(prev => prev.map(m => 
             m.id === assistantId ? { ...m, content: m.content + `\n\n**[请求发生错误: ${err.message || err}]**` } : m
           ));
@@ -181,7 +197,7 @@ export default function AIConsultationView({ onSaveToNote }) {
                       <div className="whitespace-pre-wrap text-sm">{msg.content}</div>
                     ) : (
                       <div className="prose prose-sm dark:prose-invert max-w-none prose-p:leading-relaxed prose-pre:bg-gray-900 prose-pre:text-gray-100">
-                        <ReactMarkdown>{msg.content}</ReactMarkdown>
+                        <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
                       </div>
                     )}
                   </div>

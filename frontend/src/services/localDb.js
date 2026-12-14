@@ -6,6 +6,17 @@
 const DB_NAME = 'LocalAINote_iOS_DB';
 const DB_VERSION = 2;
 
+export function normalizeSyncTime(value) {
+  if (!value) return value;
+  const text = String(value).trim();
+  if (!text) return value;
+  const iso = text.includes(' ') && !text.includes('T') ? text.replace(' ', 'T') : text;
+  const hasZone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(iso);
+  const date = new Date(hasZone ? iso : `${iso}Z`);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toISOString().replace(/\.\d{3}Z$/, '');
+}
+
 class LocalDatabase {
   constructor() {
     this.db = null;
@@ -186,7 +197,10 @@ class LocalDatabase {
     if (permanent) {
       return new Promise((resolve, reject) => {
         const request = store.delete(id);
-        request.onsuccess = () => resolve(true);
+        request.onsuccess = async () => {
+          try { await this.enqueueDeletion('note', id); } catch (e) { console.warn(e); }
+          resolve(true);
+        };
         request.onerror = reject;
       });
     } else {
@@ -257,7 +271,10 @@ class LocalDatabase {
     const store = await this.getStore('notebooks', 'readwrite');
     return new Promise((resolve, reject) => {
       const request = store.delete(id);
-      request.onsuccess = () => resolve(true);
+      request.onsuccess = async () => {
+        try { await this.enqueueDeletion('notebook', id); } catch (e) { console.warn(e); }
+        resolve(true);
+      };
       request.onerror = reject;
     });
   }
@@ -350,7 +367,10 @@ class LocalDatabase {
     const store = await this.getStore('memos', 'readwrite');
     return new Promise((resolve, reject) => {
       const req = store.delete(id);
-      req.onsuccess = () => resolve(true);
+      req.onsuccess = async () => {
+        try { await this.enqueueDeletion('memo', id); } catch (e) { console.warn(e); }
+        resolve(true);
+      };
       req.onerror = reject;
     });
   }
@@ -464,6 +484,49 @@ class LocalDatabase {
     return dateMap;
   }
 
+  normalizeSyncTime(value) {
+    return normalizeSyncTime(value);
+  }
+
+  normalizeEntityTimes(entity) {
+    if (!entity || typeof entity !== 'object') return entity;
+    const next = { ...entity };
+    if (next.created_at) next.created_at = this.normalizeSyncTime(next.created_at);
+    if (next.updated_at) next.updated_at = this.normalizeSyncTime(next.updated_at);
+    return next;
+  }
+
+  async getPendingDeletions() {
+    const data = await this.getSyncMeta('pending_deletions', null);
+    return {
+      notes: Array.isArray(data?.notes) ? data.notes.map(String) : [],
+      notebooks: Array.isArray(data?.notebooks) ? data.notebooks.map(String) : [],
+      memos: Array.isArray(data?.memos) ? data.memos.map(String) : []
+    };
+  }
+
+  async enqueueDeletion(kind, id) {
+    if (!id) return;
+    const pending = await this.getPendingDeletions();
+    const key = kind === 'notebook' ? 'notebooks' : kind === 'memo' ? 'memos' : 'notes';
+    const value = String(id);
+    if (!pending[key].includes(value)) pending[key].push(value);
+    await this.setSyncMeta('pending_deletions', pending);
+  }
+
+  async clearPushedDeletions(pushed = {}) {
+    const pending = await this.getPendingDeletions();
+    const remove = (list, ids) => {
+      const drop = new Set((ids || []).map(String));
+      return list.filter((item) => !drop.has(String(item)));
+    };
+    await this.setSyncMeta('pending_deletions', {
+      notes: remove(pending.notes, pushed.notes),
+      notebooks: remove(pending.notebooks, pushed.notebooks),
+      memos: remove(pending.memos, pushed.memos)
+    });
+  }
+
   // ----------------- 同步元数据管理 (Sync Meta) -----------------
   async getSyncMeta(key, defaultValue = null) {
     const store = await this.getStore('sync_meta', 'readonly');
@@ -484,22 +547,34 @@ class LocalDatabase {
   }
 
   // 批量同步数据使用单个多 store 原子事务
+  collectDeletedIds(...groups) {
+    const ids = [];
+    groups.forEach((group) => {
+      if (!Array.isArray(group)) return;
+      group.forEach((id) => {
+        if (id != null && id !== '' && !ids.includes(String(id))) ids.push(String(id));
+      });
+    });
+    return ids;
+  }
+
   async bulkApplySyncData(serverData) {
     await this.initPromise;
-    const { 
-      server_notebooks = [], 
-      server_notes = [], 
-      server_memos = [] 
-    } = serverData;
+    const server_notebooks = serverData.server_notebooks || serverData.notebooks || [];
+    const server_notes = serverData.server_notes || serverData.notes || [];
+    const server_memos = serverData.server_memos || serverData.memos || [];
+    const deletedNotes = this.collectDeletedIds(serverData.server_deleted_note_ids, serverData.deleted_note_ids);
+    const deletedNotebooks = this.collectDeletedIds(serverData.server_deleted_notebook_ids, serverData.deleted_notebook_ids);
+    const deletedMemos = this.collectDeletedIds(serverData.server_deleted_memo_ids, serverData.deleted_memo_ids);
 
     const storeNames = [];
-    if (server_notebooks.length > 0) storeNames.push('notebooks');
-    if (server_notes.length > 0) storeNames.push('notes');
-    if (server_memos.length > 0) storeNames.push('memos');
+    if (server_notebooks.length > 0 || deletedNotebooks.length > 0) storeNames.push('notebooks');
+    if (server_notes.length > 0 || deletedNotes.length > 0) storeNames.push('notes');
+    if (server_memos.length > 0 || deletedMemos.length > 0) storeNames.push('memos');
 
     if (storeNames.length === 0) {
       if (serverData.sync_timestamp) {
-        await this.setSyncMeta('last_sync_time', serverData.sync_timestamp);
+        await this.setSyncMeta('last_sync_time', this.normalizeSyncTime(serverData.sync_timestamp));
       }
       return true;
     }
@@ -507,30 +582,27 @@ class LocalDatabase {
     return new Promise((resolve, reject) => {
       const tx = this.db.transaction(storeNames, 'readwrite');
 
-      if (server_notebooks.length > 0) {
+      if (storeNames.includes('notebooks')) {
         const nbStore = tx.objectStore('notebooks');
-        for (const nb of server_notebooks) {
-          nbStore.put(nb);
-        }
+        for (const nb of server_notebooks) nbStore.put(this.normalizeEntityTimes(nb));
+        deletedNotebooks.forEach((id) => nbStore.delete(id));
       }
 
-      if (server_notes.length > 0) {
+      if (storeNames.includes('notes')) {
         const noteStore = tx.objectStore('notes');
-        for (const note of server_notes) {
-          noteStore.put(note);
-        }
+        for (const note of server_notes) noteStore.put(this.normalizeEntityTimes(note));
+        deletedNotes.forEach((id) => noteStore.delete(id));
       }
 
-      if (server_memos.length > 0) {
+      if (storeNames.includes('memos')) {
         const memoStore = tx.objectStore('memos');
-        for (const memo of server_memos) {
-          memoStore.put(memo);
-        }
+        for (const memo of server_memos) memoStore.put(this.normalizeEntityTimes(memo));
+        deletedMemos.forEach((id) => memoStore.delete(id));
       }
 
       tx.oncomplete = async () => {
         if (serverData.sync_timestamp) {
-          await this.setSyncMeta('last_sync_time', serverData.sync_timestamp);
+          await this.setSyncMeta('last_sync_time', this.normalizeSyncTime(serverData.sync_timestamp));
         }
         resolve(true);
       };

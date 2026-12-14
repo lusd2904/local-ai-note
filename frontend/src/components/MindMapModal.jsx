@@ -6,6 +6,14 @@ import { streamAIAnalyze } from '../api/client';
 /**
  * 本地智能大纲转 Mermaid 思维导图解析器 (作为离线或网络故障时的超强后备保障)
  */
+function sanitizeMermaidLabel(text) {
+  const cleaned = String(text || '')
+    .replace(/[()[\]{}#"'`<>:;|&\\]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || '要点';
+}
+
 function generateLocalMindMapFromText(text) {
   if (!text || !text.trim()) {
     return `mindmap\n  root((未命名笔记))\n    要点一\n    要点二`;
@@ -18,15 +26,15 @@ function generateLocalMindMapFromText(text) {
 
   for (const line of lines) {
     if (line.startsWith('# ') && rootTitle === '核心主题') {
-      rootTitle = line.replace('# ', '').replace(/[()\[\]{}]/g, '').trim() || rootTitle;
+      rootTitle = sanitizeMermaidLabel(line.replace('# ', '')) || rootTitle;
     } else if (line.startsWith('## ')) {
-      const bTitle = line.replace('## ', '').replace(/[()\[\]{}]/g, '').trim();
+      const bTitle = sanitizeMermaidLabel(line.replace('## ', ''));
       if (bTitle) {
         currentBranch = { title: bTitle, sub: [] };
         branches.push(currentBranch);
       }
     } else if (line.startsWith('### ') || line.startsWith('- ') || line.startsWith('* ') || /^\d+\.\s/.test(line)) {
-      const subTitle = line.replace(/^###\s|^[-*]\s|^\d+\.\s/, '').replace(/[()\[\]{}]/g, '').trim();
+      const subTitle = sanitizeMermaidLabel(line.replace(/^###\s|^[-*]\s|^\d+\.\s/, ''));
       if (subTitle && subTitle.length < 30) {
         if (!currentBranch) {
           currentBranch = { title: '主要要点', sub: [] };
@@ -45,7 +53,7 @@ function generateLocalMindMapFromText(text) {
     if (paras.length > 0) {
       branches.push({
         title: '核心内容',
-        sub: paras.map(p => p.slice(0, 20))
+        sub: paras.map(p => sanitizeMermaidLabel(p.slice(0, 20)))
       });
     } else {
       branches.push({ title: '要点一', sub: ['子要点 A', '子要点 B'] });
@@ -53,11 +61,11 @@ function generateLocalMindMapFromText(text) {
     }
   }
 
-  let code = `mindmap\n  root((${rootTitle}))\n`;
+  let code = `mindmap\n  root((${sanitizeMermaidLabel(rootTitle)}))\n`;
   for (const b of branches.slice(0, 6)) {
-    code += `    ${b.title}\n`;
+    code += `    ${sanitizeMermaidLabel(b.title)}\n`;
     for (const s of b.sub.slice(0, 5)) {
-      code += `      ${s}\n`;
+      code += `      ${sanitizeMermaidLabel(s)}\n`;
     }
   }
 
@@ -75,13 +83,14 @@ export default function MindMapModal({
   const [isLoading, setIsLoading] = useState(false);
   const [statusText, setStatusText] = useState('');
   const [copied, setCopied] = useState(false);
+  const [renderError, setRenderError] = useState('');
   const containerRef = useRef(null);
 
   useEffect(() => {
     mermaid.initialize({
       startOnLoad: false,
       theme: 'default',
-      securityLevel: 'loose',
+      securityLevel: 'strict',
       mindmap: {
         useMaxWidth: true
       }
@@ -89,7 +98,8 @@ export default function MindMapModal({
   }, []);
 
   const renderMermaid = async (code) => {
-    if (!containerRef.current) return;
+    if (!containerRef.current || !code) return;
+    setRenderError('');
     try {
       containerRef.current.innerHTML = '';
       const id = 'mermaid-' + Math.random().toString(36).substring(2);
@@ -99,14 +109,8 @@ export default function MindMapModal({
         containerRef.current.innerHTML = svg;
       }
     } catch (e) {
-      if (containerRef.current) {
-        containerRef.current.innerHTML = `
-          <div class="text-center p-6 space-y-2">
-            <div class="text-amber-500 text-xs font-semibold">⚠️ 正在调整思维导图排版...</div>
-            <div class="text-[11px] text-gray-400 font-mono">${e.message}</div>
-          </div>
-        `;
-      }
+      if (containerRef.current) containerRef.current.innerHTML = '';
+      setRenderError(e?.message || '思维导图渲染失败');
     }
   };
 
@@ -177,6 +181,14 @@ export default function MindMapModal({
       generateMap();
     }
   }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen || showCode || !mermaidCode) return undefined;
+    const timer = setTimeout(() => {
+      renderMermaid(mermaidCode);
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [showCode, mermaidCode, isOpen]);
 
   if (!isOpen) return null;
 
@@ -285,7 +297,15 @@ export default function MindMapModal({
               placeholder="mindmap\n  root((主题))\n    分支一"
             />
           ) : (
-            <div ref={containerRef} className="w-full h-full flex items-center justify-center overflow-auto p-4" />
+            <div className="w-full h-full flex flex-col items-center justify-center overflow-auto p-4">
+              {renderError && (
+                <div className="text-center p-6 space-y-2">
+                  <div className="text-amber-500 text-xs font-semibold">思维导图渲染失败，请检查语法后重试</div>
+                  <div className="text-[11px] text-gray-400 font-mono break-all">{renderError}</div>
+                </div>
+              )}
+              <div ref={containerRef} className="w-full flex-1 flex items-center justify-center" />
+            </div>
           )}
         </div>
       </div>

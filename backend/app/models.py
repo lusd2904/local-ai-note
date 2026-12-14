@@ -36,7 +36,7 @@ class Note(Base):
     is_starred = Column(Boolean, default=False)
     is_trashed = Column(Boolean, default=False)
     is_locked = Column(Boolean, default=False)
-    password_hash = Column(String(128), nullable=True)
+    password_hash = Column(String(255), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -60,7 +60,7 @@ class AudioRecord(Base):
     transcription_segments = Column(Text, default="[]")  # JSON array: [{start: 0, end: 5, text: "..."}]
     ai_summary = Column(Text, default="")                # AI 结构化会议纪要
     action_items = Column(Text, default="[]")            # 待办清单 JSON array
-    status = Column(String(30), default="completed")     # uploading, transcribing, analyzing, completed, error
+    status = Column(String(30), default="idle")  # idle, processing, transcribing, analyzing, completed, error
     error_msg = Column(Text, default="")
 
     created_at = Column(DateTime, default=datetime.utcnow)
@@ -134,3 +134,10 @@ class DatabaseRow(Base):
     database = relationship("Database", back_populates="rows")
 
 
+
+class SyncTombstone(Base):
+    __tablename__ = "sync_tombstones"
+    id = Column(String(36), primary_key=True, default=generate_uuid)
+    entity_type = Column(String(30), nullable=False, index=True)
+    entity_id = Column(String(36), nullable=False, index=True)
+    deleted_at = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)

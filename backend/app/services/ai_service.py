@@ -9,61 +9,48 @@ from ..config import settings
 
 logger = logging.getLogger(__name__)
 
-def get_ai_config(db: Session) -> Dict[str, Any]:
-    """获取用户当前默认生效的 AI 渠道与模型配置"""
-    ai_setting = db.query(AISetting).filter(AISetting.id == "default").first()
-    if ai_setting:
-        active_p = ai_setting.active_provider or ai_setting.provider or "claude"
-        if active_p in ("openai", "deepseek"):
-            active_p = "grok"
+PROVIDER_DEFAULTS = {
+    "claude": ("https://api.anthropic.com/v1", "claude-3-7-sonnet-20250219"),
+    "openai": ("https://api.openai.com/v1", "gpt-4o-mini"),
+    "deepseek": ("https://api.deepseek.com/v1", "deepseek-chat"),
+    "grok": ("https://api.x.ai/v1", "grok-3"),
+    "ollama": ("http://localhost:11434/v1", "qwen2.5:7b"),
+    "custom": ("https://api.openai.com/v1", ""),
+}
 
-        defaults = {
-            "claude": ("https://api.anthropic.com/v1", "claude-3-7-sonnet-20250219"),
-            "grok": ("https://api.x.ai/v1", "grok-3"),
-            "ollama": ("http://localhost:11434/v1", "qwen2.5:7b"),
-        }
-        default_url, default_model = defaults.get(active_p, defaults["grok"])
-
-        # 尝试从多渠道字典中读取
-        if ai_setting.providers_config:
-            try:
-                p_map = json.loads(ai_setting.providers_config)
-                cfg = p_map.get(active_p) if isinstance(p_map.get(active_p), dict) else None
-                if not cfg and active_p == "grok":
-                    cfg = p_map.get("openai") if isinstance(p_map.get("openai"), dict) else p_map.get("deepseek")
-                if isinstance(cfg, dict):
-                    return {
-                        "provider": active_p,
-                        "api_key": cfg.get("api_key") or ("ollama" if active_p == "ollama" else ""),
-                        "base_url": cfg.get("base_url") or default_url,
-                        "model_name": cfg.get("model_name") or default_model,
-                        "reasoning_effort": cfg.get("reasoning_effort") or ai_setting.reasoning_effort or "medium",
-                        "whisper_model": ai_setting.whisper_model or "whisper-1",
-                        "temperature": cfg.get("temperature", 0.7)
-                    }
-            except Exception:
-                pass
-
-        # 回退到单字段
-        return {
-            "provider": active_p,
-            "api_key": ai_setting.api_key or ("ollama" if active_p == "ollama" else ""),
-            "base_url": ai_setting.base_url or "https://api.anthropic.com/v1",
-            "model_name": ai_setting.model_name or "claude-3-7-sonnet-20250219",
-            "reasoning_effort": ai_setting.reasoning_effort or "medium",
-            "whisper_model": ai_setting.whisper_model or "whisper-1",
-            "temperature": ai_setting.temperature if ai_setting.temperature is not None else 0.7
-        }
-
-    return {
-        "provider": "claude",
-        "api_key": settings.AI_API_KEY,
-        "base_url": settings.AI_BASE_URL,
-        "model_name": settings.AI_MODEL,
-        "reasoning_effort": "medium",
-        "whisper_model": "whisper-1",
-        "temperature": 0.7
-    }
+def get_ai_config(db: Optional[Session] = None, provider=None, model_name=None) -> Dict[str, Any]:
+    setting = db.get(AISetting, "default") if db else None
+    active = (setting.active_provider or setting.provider) if setting else "claude"
+    selected = provider or active or "claude"
+    url, model = PROVIDER_DEFAULTS.get(selected, PROVIDER_DEFAULTS["custom"])
+    result = {"provider": selected, "api_key": "ollama" if selected == "ollama" else "",
+              "base_url": url, "model_name": model, "reasoning_effort": "medium",
+              "whisper_model": "whisper-1", "temperature": 0.7}
+    if setting:
+        result["whisper_model"] = setting.whisper_model or "whisper-1"
+        if selected == active:
+            for key in ("api_key", "base_url", "model_name", "reasoning_effort", "temperature"):
+                value = getattr(setting, key)
+                if value is not None and value != "":
+                    result[key] = value
+        try:
+            providers = json.loads(setting.providers_config or "{}")
+            cfg = providers.get(selected, {}) if isinstance(providers, dict) else {}
+            if isinstance(cfg, dict):
+                for key in ("api_key", "base_url", "model_name", "reasoning_effort", "temperature"):
+                    value = cfg.get(key)
+                    if value is None or (key != "temperature" and not value):
+                        continue
+                    if key == "api_key" and any(mask in str(value) for mask in ("*", "...", "…")):
+                        continue
+                    result[key] = value
+        except (ValueError, TypeError):
+            pass
+    elif selected == "claude":
+        result.update(api_key=settings.AI_API_KEY, base_url=settings.AI_BASE_URL, model_name=settings.AI_MODEL)
+    if model_name:
+        result["model_name"] = model_name
+    return result
 
 def get_openai_client(config: Dict[str, Any]) -> AsyncOpenAI:
     """获取标准 OpenAI 兼容客户端"""
@@ -85,6 +72,8 @@ async def call_claude_native_stream(
     reasoning_effort: str = "medium"
 ) -> AsyncGenerator[str, None]:
     """通过 Anthropic 原生 SSE 流式传输调用 Claude，支持 Extended Thinking 深度思考"""
+    if not api_key:
+        raise ValueError("尚未配置 AI API Key，请在设置中配置")
     url = base_url.rstrip("/")
     if not url.endswith("/messages"):
         url = f"{url}/v1/messages" if not url.endswith("/v1") else f"{url}/messages"
@@ -131,9 +120,7 @@ async def call_claude_native_stream(
     async with httpx.AsyncClient(timeout=120.0) as client:
         async with client.stream("POST", url, headers=headers, json=payload) as response:
             if response.status_code != 200:
-                err_text = await response.aread()
-                yield f"[AI 错误: {response.status_code}] {err_text.decode('utf-8', errors='ignore')}"
-                return
+                raise RuntimeError(f"AI 服务返回 HTTP {response.status_code}")
 
             async for line in response.aiter_lines():
                 if not line or not line.startswith("data: "):
@@ -148,10 +135,9 @@ async def call_claude_native_stream(
                         delta = event_data.get("delta", {})
                         if delta.get("type") == "text_delta":
                             yield delta.get("text", "")
-                        elif delta.get("type") == "thinking_delta":
-                            # 深度思考过程 token，以特殊流式形式呈现或直接输出
-                            yield delta.get("thinking", "")
-                except Exception:
+                    elif e_type == "error":
+                        raise RuntimeError("AI 流式服务返回错误")
+                except json.JSONDecodeError:
                     continue
 
 async def call_llm_stream(
@@ -160,11 +146,17 @@ async def call_llm_stream(
     config: Dict[str, Any] = None
 ) -> AsyncGenerator[str, None]:
     """统一流式大模型调度器：自动分发 SSE 流式响应"""
+    config = config or get_ai_config()
     base_url = config.get("base_url", "").lower()
     api_key = config.get("api_key", "")
     model_name = config.get("model_name", "")
     temperature = config.get("temperature", 0.7)
     reasoning_effort = config.get("reasoning_effort", "medium")
+
+    from urllib.parse import urlparse
+    hostname = urlparse(base_url).hostname
+    if not api_key and config.get("provider") != "ollama" and hostname not in {"localhost", "127.0.0.1", "::1"}:
+        raise ValueError("尚未配置 AI API Key，请在设置中配置")
 
     # 判定是否使用 Claude 原生协议
     is_claude_native = "anthropic.com" in base_url or ("claude" in model_name.lower() and "openai" not in base_url and "localhost" not in base_url)
@@ -210,12 +202,12 @@ async def call_llm_stream(
                 # 提取常规文本
                 if hasattr(delta, "content") and delta.content:
                     yield delta.content
-                # 提取 DeepSeek R1 reasoning_content 思考过程
-                elif hasattr(delta, "reasoning_content") and delta.reasoning_content:
-                    yield delta.reasoning_content
+                # Reasoning is never part of a document or structured result.
     except Exception as e:
         logger.error(f"Stream LLM error: {e}")
-        yield f"\n[AI 发生错误: {str(e)}]"
+        raise
+    finally:
+        await client.close()
 
 async def call_llm(messages: List[Dict[str, str]], system_prompt: str = "", config: Dict[str, Any] = None) -> str:
     """非流式回退调度器"""
@@ -300,26 +292,13 @@ class AIService:
         return prompts.get(action, prompts["summary"])
 
     @staticmethod
-    async def analyze_note_stream(content: str, action: str, target_lang: str = "English", db: Optional[Session] = None) -> AsyncGenerator[str, None]:
+    async def analyze_note_stream(content: str, action: str, target_lang: str = "English", db: Optional[Session] = None, provider=None, model_name=None) -> AsyncGenerator[str, None]:
         """流式执行快捷笔记分析算子"""
         if not content.strip():
             yield "笔记内容为空，无法进行分析。"
             return
 
-        config = get_ai_config(db) if db else {
-            "api_key": settings.AI_API_KEY,
-            "base_url": settings.AI_BASE_URL,
-            "model_name": settings.AI_MODEL,
-            "temperature": 0.7,
-            "reasoning_effort": "medium"
-        }
-
-        if not config["api_key"] and "localhost" not in config["base_url"] and "127.0.0.1" not in config["base_url"]:
-            yield (
-                "【提示】当前尚未配置 AI API Key。请点击左下角「设置」填入您的 API Key "
-                "（支持 Grok / xAI、Claude 或本地 Ollama）。"
-            )
-            return
+        config = get_ai_config(db, provider, model_name)
 
         user_prompt = AIService.get_prompt_for_action(action, content, target_lang)
 
@@ -331,22 +310,16 @@ class AIService:
             yield chunk
 
     @staticmethod
-    async def analyze_note(content: str, action: str, target_lang: str = "English", db: Optional[Session] = None) -> str:
+    async def analyze_note(content: str, action: str, target_lang: str = "English", db: Optional[Session] = None, provider=None, model_name=None) -> str:
         chunks = []
-        async for chunk in AIService.analyze_note_stream(content, action, target_lang, db):
+        async for chunk in AIService.analyze_note_stream(content, action, target_lang, db, provider, model_name):
             chunks.append(chunk)
         return "".join(chunks)
 
     @staticmethod
-    async def chat_with_note_stream(messages: List[Dict[str, str]], note_context: str = "", audio_context: str = "", db: Optional[Session] = None) -> AsyncGenerator[str, None]:
+    async def chat_with_note_stream(messages: List[Dict[str, str]], note_context: str = "", audio_context: str = "", db: Optional[Session] = None, provider=None, model_name=None) -> AsyncGenerator[str, None]:
         """流式智能问答 (Chat with Note Stream)"""
-        config = get_ai_config(db) if db else {
-            "api_key": settings.AI_API_KEY,
-            "base_url": settings.AI_BASE_URL,
-            "model_name": settings.AI_MODEL,
-            "temperature": 0.7,
-            "reasoning_effort": "medium"
-        }
+        config = get_ai_config(db, provider, model_name)
 
         system_content = (
             "你是一个内置在 macOS 本地笔记应用中的专属 AI 助理 (Note Copilot)。\n"
@@ -367,9 +340,9 @@ class AIService:
             yield chunk
 
     @staticmethod
-    async def chat_with_note(messages: List[Dict[str, str]], note_context: str = "", audio_context: str = "", db: Optional[Session] = None) -> str:
+    async def chat_with_note(messages: List[Dict[str, str]], note_context: str = "", audio_context: str = "", db: Optional[Session] = None, provider=None, model_name=None) -> str:
         chunks = []
-        async for chunk in AIService.chat_with_note_stream(messages, note_context, audio_context, db):
+        async for chunk in AIService.chat_with_note_stream(messages, note_context, audio_context, db, provider, model_name):
             chunks.append(chunk)
         return "".join(chunks)
 
@@ -377,7 +350,7 @@ class AIService:
     async def generate_meeting_minutes(transcription: str, db: Optional[Session] = None) -> Dict[str, Any]:
         """将录音转录逐字稿转化为结构化会议纪要与待办清单"""
         if not transcription.strip():
-            return {"summary": "录音未包含有效文字内容。", "action_items": []}
+            return {"title": "语音录音分析", "overview": "录音未包含有效文字内容。", "key_decisions": [], "action_items": [], "agenda_breakdown": []}
 
         config = get_ai_config(db) if db else {
             "api_key": settings.AI_API_KEY,
@@ -417,7 +390,17 @@ class AIService:
             if cleaned.endswith("```"):
                 cleaned = cleaned[:-3]
             
-            return json.loads(cleaned.strip())
+            result = json.loads(cleaned.strip())
+            if not isinstance(result, dict):
+                raise ValueError("AI 纪要必须为 JSON 对象")
+            return {
+                "title": str(result.get("title") or "语音录音分析"),
+                "overview": str(result.get("overview") or ""),
+                "key_decisions": [str(x) for x in result.get("key_decisions", [])] if isinstance(result.get("key_decisions"), list) else [],
+                "action_items": [{k: str(x.get(k) or "") for k in ("task", "assignee", "due_date")}
+                                 for x in result.get("action_items", []) if isinstance(x, dict)] if isinstance(result.get("action_items"), list) else [],
+                "agenda_breakdown": [str(x) for x in result.get("agenda_breakdown", [])] if isinstance(result.get("agenda_breakdown"), list) else [],
+            }
         except Exception as e:
             logger.error(f"Meeting minutes generation error: {e}")
             return {

@@ -3,7 +3,7 @@ import {
   X, Sparkles, Key, Check,
   Bot, Zap, Cpu, CheckCircle2, AlertCircle, RefreshCw 
 } from 'lucide-react';
-import { getAISettings, updateAISettings, analyzeContent, downloadBackup, restoreBackup } from '../api/client';
+import { getAISettings, updateAISettings, testAIConnection, downloadBackup, restoreBackup } from '../api/client';
 
 const DEFAULT_PROVIDERS = {
   claude: {
@@ -176,21 +176,23 @@ export default function SettingsModal({ isOpen, onClose }) {
   const handleTestConnection = async () => {
     setTesting(true);
     setTestResult(null);
+    const cfg = providersConfig[viewingProvider] || {};
+    const payload = {
+      provider: viewingProvider,
+      base_url: cfg.base_url || '',
+      model_name: cfg.model_name || '',
+      temperature: cfg.temperature !== undefined ? cfg.temperature : 0.7
+    };
+    if (cfg.reasoning_effort) payload.reasoning_effort = cfg.reasoning_effort;
+    if (cfg.api_key && !isMaskedKey(cfg.api_key)) payload.api_key = cfg.api_key;
     try {
-      // 先保存
-      await handleSave();
-      
-      // 测试当前正在查看/编辑的渠道
-      const res = await analyzeContent({
-        content: '这是一条用于测试 AI 模型连接的本地测试文本。',
-        action: 'summary'
+      const res = await testAIConnection(payload);
+      const latency = typeof res?.latency_ms === 'number' ? `，延迟 ${res.latency_ms} ms` : '';
+      const target = [res?.provider || viewingProvider, res?.model_name || cfg.model_name].filter(Boolean).join(' / ');
+      setTestResult({
+        success: Boolean(res?.success),
+        message: `${res?.message || (res?.success ? '连接成功' : '连接失败')}${target ? `（${target}）` : ''}${latency}`
       });
-      const text = res.result || '';
-      if (text.includes('尚未配置')) {
-        setTestResult({ success: false, message: text });
-      } else {
-        setTestResult({ success: true, message: text || '连接成功！AI 响应正常。' });
-      }
     } catch (err) {
       setTestResult({ success: false, message: '连接测试失败: ' + (err.response?.data?.detail || err.message) });
     } finally {

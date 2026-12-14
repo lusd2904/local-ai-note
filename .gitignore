@@ -15,6 +15,8 @@ next_plan.md
 SECURITY_*.md
 test_*.py
 *.test.py
+!backend/tests/
+!backend/tests/**/*.py
 
 # macOS 系统缓存
 .DS_Store

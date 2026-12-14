@@ -16,7 +16,22 @@ export const getNotes = (params = {}) => api.get('/notes', { params }).then(res 
 export const getNoteStats = () => api.get('/notes/stats').then(res => res.data);
 export const getNote = (id) => api.get(`/notes/${id}`).then(res => res.data);
 export const createNote = (data) => api.post('/notes', data).then(res => res.data);
-export const updateNote = (id, data) => api.put(`/notes/${id}`, data).then(res => res.data);
+function noteUnlockHeaders(unlockToken) {
+  if (!unlockToken) return {};
+  return { 'X-Note-Unlock-Token': unlockToken };
+}
+
+function attachUnlockToken(res) {
+  const token = res?.data?.unlock_token || res?.headers?.['x-note-unlock-token'] || '';
+  if (token && res?.data && typeof res.data === 'object') {
+    return { ...res.data, unlock_token: token };
+  }
+  return res.data;
+}
+
+export const updateNote = (id, data, unlockToken) => api.put(`/notes/${id}`, data, {
+  headers: noteUnlockHeaders(unlockToken)
+}).then(res => res.data);
 export const deleteNote = (id, permanent = false) => api.delete(`/notes/${id}`, { params: { permanent } }).then(res => res.data);
 export const restoreNote = (id) => api.post(`/notes/${id}/restore`).then(res => res.data);
 export const emptyTrash = () => api.delete('/notes/trash/empty').then(res => res.data);
@@ -38,106 +53,121 @@ export const analyzeContent = (data) => api.post('/ai/analyze', data).then(res =
 export const chatWithNote = (data) => api.post('/ai/chat', data).then(res => res.data);
 export const getAISettings = () => api.get('/ai/settings').then(res => res.data);
 export const updateAISettings = (data) => api.post('/ai/settings', data).then(res => res.data);
-export const testAIConnection = () => api.post('/ai/test-connection').then(res => res.data);
+export const testAIConnection = (payload = {}) => api.post('/ai/test-connection', payload || {}).then(res => res.data);
 
-// 🌟 流式 AI 快捷分析算子 (SSE)
-export const streamAIAnalyze = async ({ content, action, target_lang }, onChunk, onComplete, onError) => {
-  try {
-    const response = await fetch('/api/ai/analyze/stream', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ content, action, target_lang })
-    });
+function isAbortError(err, signal) {
+  return signal?.aborted || err?.name === 'AbortError';
+}
 
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+async function consumeSSE(response, { onChunk, onComplete, onError, signal }) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let settled = false;
+
+  const onAbort = () => {
+    reader.cancel().catch(() => {});
+  };
+  if (signal) {
+    if (signal.aborted) {
+      onAbort();
+      return;
     }
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
 
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder('utf-8');
-    let buffer = '';
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n\n');
-      buffer = lines.pop() || '';
-
-      for (const line of lines) {
-        if (line.startsWith('data: ')) {
-          try {
-            const data = JSON.parse(line.slice(6));
-            if (data.error) {
-              if (onError) onError(new Error(data.error));
-              return;
-            }
-            if (data.chunk && onChunk) {
-              onChunk(data.chunk);
-            }
-            if (data.done) {
-              if (onComplete) onComplete();
-              return;
-            }
-          } catch (e) {}
+  const handleFrame = (frame) => {
+    const rows = frame.split(/\r?\n/);
+    for (const row of rows) {
+      const matched = row.match(/^data:\s?(.*)$/);
+      if (!matched) continue;
+      const payload = matched[1].trim();
+      if (!payload || payload === '[DONE]') continue;
+      try {
+        const data = JSON.parse(payload);
+        if (data.error) {
+          settled = true;
+          if (onError) onError(new Error(data.error));
+          return true;
         }
+        if (data.chunk && onChunk) onChunk(data.chunk);
+        if (data.done) {
+          settled = true;
+          if (onComplete) onComplete();
+          return true;
+        }
+      } catch (e) {
+        // 忽略心跳或半包 JSON
       }
     }
-    if (onComplete) onComplete();
+    return false;
+  };
+
+  try {
+    while (true) {
+      if (signal?.aborted) return;
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const frames = buffer.split(/\r?\n\r?\n/);
+      buffer = frames.pop() || '';
+      for (const frame of frames) {
+        if (handleFrame(frame)) return;
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim() && handleFrame(buffer)) return;
+    if (!settled && onComplete) onComplete();
   } catch (err) {
+    if (isAbortError(err, signal)) return;
     if (onError) onError(err);
+  } finally {
+    if (signal) signal.removeEventListener('abort', onAbort);
   }
+}
+
+async function postSSE(url, body, handlers) {
+  const { signal } = handlers;
+  try {
+    if (signal?.aborted) return;
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal
+    });
+    if (!response.ok) {
+      let detail = `HTTP ${response.status}: ${response.statusText}`;
+      try {
+        const text = await response.text();
+        const json = JSON.parse(text);
+        if (json?.detail) detail = typeof json.detail === 'string' ? json.detail : JSON.stringify(json.detail);
+      } catch (e) {
+        // 保留 HTTP 状态文案
+      }
+      throw new Error(detail);
+    }
+    await consumeSSE(response, handlers);
+  } catch (err) {
+    if (isAbortError(err, signal)) return;
+    if (handlers.onError) handlers.onError(err);
+  }
+}
+
+// 🌟 流式 AI 快捷分析算子 (SSE)
+export const streamAIAnalyze = async ({ content, action, target_lang, provider, model_name, signal }, onChunk, onComplete, onError) => {
+  const body = { content, action, target_lang };
+  if (provider) body.provider = provider;
+  if (model_name) body.model_name = model_name;
+  await postSSE('/api/ai/analyze/stream', body, { onChunk, onComplete, onError, signal });
 };
 
 // 🌟 流式 AI Copilot 问答 (SSE)
-export const streamAIChat = async ({ messages, note_title, note_content, audio_transcript }, onChunk, onComplete, onError) => {
-  try {
-    const response = await fetch('/api/ai/chat/stream', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ messages, note_title, note_content, audio_transcript })
-    });
-
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-    }
-
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder('utf-8');
-    let buffer = '';
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n\n');
-      buffer = lines.pop() || '';
-
-      for (const line of lines) {
-        if (line.startsWith('data: ')) {
-          try {
-            const data = JSON.parse(line.slice(6));
-            if (data.error) {
-              if (onError) onError(new Error(data.error));
-              return;
-            }
-            if (data.chunk && onChunk) {
-              onChunk(data.chunk);
-            }
-            if (data.done) {
-              if (onComplete) onComplete();
-              return;
-            }
-          } catch (e) {}
-        }
-      }
-    }
-    if (onComplete) onComplete();
-  } catch (err) {
-    if (onError) onError(err);
-  }
+export const streamAIChat = async ({ messages, note_title, note_content, audio_transcript, provider, model_name, signal }, onChunk, onComplete, onError) => {
+  const body = { messages, note_title, note_content, audio_transcript };
+  if (provider) body.provider = provider;
+  if (model_name) body.model_name = model_name;
+  await postSSE('/api/ai/chat/stream', body, { onChunk, onComplete, onError, signal });
 };
 
 // 图片上传
@@ -150,12 +180,47 @@ export const uploadImage = (file) => {
 };
 
 // 笔记加锁与二次验证
-export const lockNote = (id, password) => api.post(`/notes/${id}/lock`, { password }).then(res => res.data);
-export const verifyNotePassword = (id, password) => api.post(`/notes/${id}/verify-password`, { password }).then(res => res.data);
+export const lockNote = (id, password) => api.post(`/notes/${id}/lock`, { password }).then(attachUnlockToken);
+export const verifyNotePassword = (id, password) => api.post(`/notes/${id}/verify-password`, { password }).then(attachUnlockToken);
 export const unlockNote = (id, password) => api.post(`/notes/${id}/unlock`, { password }).then(res => res.data);
+export const relockNote = (id, unlockToken) => api.post(`/notes/${id}/relock`, null, {
+  headers: noteUnlockHeaders(unlockToken)
+}).then(res => res.data);
+
+export const exportNoteFile = async (id, format, unlockToken) => {
+  try {
+    const res = await api.get(`/notes/${id}/export/${format}`, {
+      responseType: 'blob',
+      headers: noteUnlockHeaders(unlockToken)
+    });
+    const disp = res.headers['content-disposition'] || '';
+    const match = disp.match(/filename\*?=(?:UTF-8''|")?([^\";]+)/i);
+    const filename = match ? decodeURIComponent(match[1].replace(/"/g, '')) : `note.${format || 'bin'}`;
+    const url = window.URL.createObjectURL(res.data);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.URL.revokeObjectURL(url);
+  } catch (err) {
+    if (err.response?.data instanceof Blob) {
+      try {
+        const text = await err.response.data.text();
+        err.response.data = JSON.parse(text);
+      } catch (e) {
+        // 保留原始错误
+      }
+    }
+    throw err;
+  }
+};
 
 // 笔记克隆与批量导入
-export const cloneNote = (id) => api.post(`/notes/${id}/clone`).then(res => res.data);
+export const cloneNote = (id, unlockToken) => api.post(`/notes/${id}/clone`, null, {
+  headers: noteUnlockHeaders(unlockToken)
+}).then(res => res.data);
 export const batchImportNotes = (files, notebookId = null) => {
   const formData = new FormData();
   for (let i = 0; i < files.length; i++) {

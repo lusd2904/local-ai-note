@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import desc
 from ..database import get_db
 from ..models import Memo, Note, Notebook
+from ..services.deletion_service import add_tombstone
 from ..schemas import (
     MemoCreate, MemoUpdate, MemoOut, MemoConvertToNoteRequest, NoteOut
 )
@@ -100,6 +101,9 @@ def update_memo(memo_id: str, data: MemoUpdate, db: Session = Depends(get_db)):
         tags_list = data.tags if data.tags is not None else (json.loads(memo.tags) if memo.tags else [])
         memo.tags = json.dumps(list(set(tags_list + auto_tags)), ensure_ascii=False)
 
+    if data.content is None and data.tags is not None:
+        memo.tags = json.dumps(data.tags, ensure_ascii=False)
+
     if data.images is not None:
         memo.images = json.dumps(data.images, ensure_ascii=False)
 
@@ -139,6 +143,7 @@ def delete_memo(memo_id: str, db: Session = Depends(get_db)):
     memo = db.query(Memo).filter(Memo.id == memo_id).first()
     if not memo:
         raise HTTPException(status_code=404, detail="闪念速记不存在")
+    add_tombstone(db, "memo", memo.id)
     db.delete(memo)
     db.commit()
     return {"status": "deleted", "id": memo_id}

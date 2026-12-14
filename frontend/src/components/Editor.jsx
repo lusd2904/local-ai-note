@@ -17,33 +17,121 @@ import {
   Table as TableIcon, Minus, Strikethrough, Underline as UnderlineIcon, Copy, Edit3, ChevronDown, CheckCheck,
   Link2, BookOpen, ChevronLeft, MoreHorizontal
 } from 'lucide-react';
-import { uploadImage, streamAIAnalyze, getNoteBacklinks } from '../api/client';
+import { uploadImage, streamAIAnalyze, getNoteBacklinks, exportNoteFile } from '../api/client';
 import LockModal from './LockModal';
 import { tiptapJsonToMarkdown, makeSummary } from '../utils/markdown';
 
-// 🌟 将 Markdown 格式转换为 Tiptap 能直接渲染为高清图片与富文本的 HTML
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function inlineMarkdown(text) {
+  let html = escapeHtml(text);
+  html = html.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, '<img src="$2" alt="$1" />');
+  html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  html = html.replace(/(^|[^*])\*([^*]+)\*/g, '$1<em>$2</em>');
+  html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
+  html = html.replace(/\[\[([^\]]+)\]\]/g, '<span class="inline-flex items-center space-x-1 px-2 py-0.5 mx-0.5 rounded-lg bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-300 font-semibold border border-blue-200/80 dark:border-blue-800 text-xs shadow-xs select-none cursor-pointer hover:underline" data-internal-link="$1">🔗 $1</span>');
+  return html;
+}
+
+// 先转义原始 HTML，再转换围栏代码块、标题与列表，避免把模型输出当 HTML 插入。
 function markdownToRichHTML(md) {
   if (!md) return '';
-  let html = md;
-  // 1. 将 ![图片说明](url) 转换为 <img src="url" alt="图片说明" />
-  html = html.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, '<img src="$2" alt="$1" />');
-  // 2. 将粗体 **text** 转换为 <strong>text</strong>
-  html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  // 3. 将斜体 *text* 转换为 <em>text</em>
-  html = html.replace(/(^|[^*])\*([^*]+)\*/g, '$1<em>$2</em>');
-  // 4. 将标题转换为标准 HTML 标题
-  html = html.replace(/^### (.*$)/gim, '<h3>$1</h3>');
-  html = html.replace(/^## (.*$)/gim, '<h2>$1</h2>');
-  html = html.replace(/^# (.*$)/gim, '<h1>$1</h1>');
-  // 5. 将引用转换为 <blockquote>
-  html = html.replace(/^> (.*$)/gim, '<blockquote>$1</blockquote>');
-  // 6. 将 [[双向链接]] 转换为带图标与高亮背景的内链标签
-  html = html.replace(/\[\[([^\]]+)\]\]/g, '<span class="inline-flex items-center space-x-1 px-2 py-0.5 mx-0.5 rounded-lg bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-300 font-semibold border border-blue-200/80 dark:border-blue-800 text-xs shadow-xs select-none cursor-pointer hover:underline" data-internal-link="$1">🔗 $1</span>');
-  // 7. 换行
-  html = html.replace(/\n\n/g, '</p><p>');
-  html = html.replace(/\n/g, '<br/>');
-  return `<p>${html}</p>`;
+  const fences = [];
+  const source = String(md).replace(/```([\w-]*)[^\n]*\n?([\s\S]*?)```/g, (_, lang, code) => {
+    const safeLang = escapeHtml(String(lang || '').trim());
+    const html = `<pre><code${safeLang ? ` class="language-${safeLang}"` : ''}>${escapeHtml(String(code).replace(/\n$/, ''))}</code></pre>`;
+    const token = `%%FENCE${fences.length}%%`;
+    fences.push(html);
+    return `\n${token}\n`;
+  });
+
+  const blocks = [];
+  let paragraph = [];
+  let list = null;
+
+  const flushParagraph = () => {
+    if (!paragraph.length) return;
+    blocks.push(`<p>${inlineMarkdown(paragraph.join('\n')).replace(/\n/g, '<br/>')}</p>`);
+    paragraph = [];
+  };
+  const flushList = () => {
+    if (!list) return;
+    const tag = list.type === 'ol' ? 'ol' : 'ul';
+    blocks.push(`<${tag}>${list.items.map((item) => `<li>${inlineMarkdown(item)}</li>`).join('')}</${tag}>`);
+    list = null;
+  };
+
+  source.split('\n').forEach((line) => {
+    const fence = line.trim().match(/^%%FENCE(\d+)%%$/);
+    if (fence) {
+      flushParagraph();
+      flushList();
+      blocks.push(fences[Number(fence[1])] || '');
+      return;
+    }
+    const heading = /^(#{1,3})\s+(.*)$/.exec(line);
+    if (heading) {
+      flushParagraph();
+      flushList();
+      blocks.push(`<h${heading[1].length}>${inlineMarkdown(heading[2])}</h${heading[1].length}>`);
+      return;
+    }
+    const quote = /^>\s?(.*)$/.exec(line);
+    if (quote) {
+      flushParagraph();
+      flushList();
+      blocks.push(`<blockquote><p>${inlineMarkdown(quote[1])}</p></blockquote>`);
+      return;
+    }
+    const ordered = /^\d+\.\s+(.*)$/.exec(line);
+    const bullet = /^[-*]\s+(.*)$/.exec(line);
+    if (ordered || bullet) {
+      flushParagraph();
+      const type = ordered ? 'ol' : 'ul';
+      if (!list || list.type !== type) {
+        flushList();
+        list = { type, items: [] };
+      }
+      list.items.push((ordered || bullet)[1]);
+      return;
+    }
+    if (!line.trim()) {
+      flushParagraph();
+      flushList();
+      return;
+    }
+    flushList();
+    paragraph.push(line);
+  });
+  flushParagraph();
+  flushList();
+  return blocks.join('') || '<p></p>';
 }
+
+const AI_ACTION_LABELS = {
+  continue: '续写',
+  auto_format: '格式化',
+  correct: '纠错',
+  summary: '摘要',
+  polish: '润色',
+  polish_formal: '商务润色',
+  polish_concise: '精炼润色',
+  polish_casual: '口语润色',
+  polish_academic: '学术润色',
+  expand: '扩写',
+  extract_tags: '提炼标签'
+};
+
+const AI_REPLACE_ACTIONS = new Set([
+  'auto_format', 'correct', 'polish', 'polish_formal', 'polish_concise', 'polish_casual', 'polish_academic', 'expand'
+]);
 
 function parseNoteContent(note) {
   if (!note) return '';
@@ -149,7 +237,8 @@ function EditorCore({
   allNotes = [],
   onSelectNote,
   layout = 'desktop',
-  onBack
+  onBack,
+  unlockToken
 }) {
   const [title, setTitle] = useState(note?.title || '');
   const [notebookId, setNotebookId] = useState(note?.notebook_id || '');
@@ -226,14 +315,21 @@ function EditorCore({
   const polishMenuRef = useRef(null);
   const exportMenuRef = useRef(null);
 
-  const saveTimeoutRef = useRef(null);
+  const titleSaveTimeoutRef = useRef(null);
+  const contentSaveTimeoutRef = useRef(null);
+  const pendingTitleRef = useRef(null);
   const noteIdRef = useRef(note?.id);
   const editorRef = useRef(null);
   const onUpdateNoteRef = useRef(onUpdateNote);
   const lastSavedJsonRef = useRef('');
   const allowSaveRef = useRef(false);
+  const aiAbortRef = useRef(null);
+  const aiTipTimerRef = useRef(null);
+  const aiReqRef = useRef(0);
+  const unlockTokenRef = useRef(unlockToken);
   noteIdRef.current = note?.id;
   onUpdateNoteRef.current = onUpdateNote;
+  unlockTokenRef.current = unlockToken;
 
   const buildPayloadFromEditor = (ed) => {
     if (!ed || ed.isDestroyed) return null;
@@ -246,34 +342,66 @@ function EditorCore({
     };
   };
 
-  const persistPayload = (payload) => {
-    const id = noteIdRef.current;
+  const persistPayload = (payload, id = noteIdRef.current) => {
     if (!payload || !id || !onUpdateNoteRef.current) return Promise.resolve();
     if (payload.content_json === lastSavedJsonRef.current) return Promise.resolve();
     lastSavedJsonRef.current = payload.content_json;
     return onUpdateNoteRef.current(id, payload);
   };
 
-  const flushSave = () => {
-    if (saveTimeoutRef.current) {
-      clearTimeout(saveTimeoutRef.current);
-      saveTimeoutRef.current = null;
+  const flushSave = (id = noteIdRef.current) => {
+    if (contentSaveTimeoutRef.current) {
+      clearTimeout(contentSaveTimeoutRef.current);
+      contentSaveTimeoutRef.current = null;
     }
-    if (!allowSaveRef.current) return Promise.resolve();
-    return persistPayload(buildPayloadFromEditor(editorRef.current));
+    if (titleSaveTimeoutRef.current) {
+      clearTimeout(titleSaveTimeoutRef.current);
+      titleSaveTimeoutRef.current = null;
+    }
+    const tasks = [];
+    if (pendingTitleRef.current != null && id && onUpdateNoteRef.current) {
+      const title = pendingTitleRef.current;
+      pendingTitleRef.current = null;
+      tasks.push(onUpdateNoteRef.current(id, { title }));
+    }
+    if (allowSaveRef.current) {
+      tasks.push(persistPayload(buildPayloadFromEditor(editorRef.current), id));
+    }
+    return Promise.all(tasks);
   };
 
   useEffect(() => {
+    const activeId = note?.id;
     allowSaveRef.current = false;
     lastSavedJsonRef.current = note?.content_json || '';
-    window.__noteFlushSave = flushSave;
+    const flushActive = () => flushSave(activeId);
+    window.__noteFlushSave = flushActive;
     const readyTimer = setTimeout(() => { allowSaveRef.current = true; }, 400);
     return () => {
       clearTimeout(readyTimer);
-      flushSave();
-      if (window.__noteFlushSave === flushSave) {
+      flushActive();
+      aiAbortRef.current?.abort();
+      if (aiTipTimerRef.current) clearTimeout(aiTipTimerRef.current);
+      if (window.__noteFlushSave === flushActive) {
         delete window.__noteFlushSave;
       }
+    };
+  }, [note?.id]);
+
+  useEffect(() => {
+    const insertContent = (text) => {
+      const ed = editorRef.current;
+      if (!ed || ed.isDestroyed || text == null || text === '') return false;
+      const html = markdownToRichHTML(String(text));
+      if (!html) return false;
+      ed.chain().focus('end').insertContent(html).run();
+      const payload = buildPayloadFromEditor(ed);
+      if (payload) persistPayload(payload, noteIdRef.current);
+      return true;
+    };
+    window.__noteInsertContent = insertContent;
+    return () => {
+      if (window.__noteInsertContent === insertContent) delete window.__noteInsertContent;
     };
   }, [note?.id]);
 
@@ -370,9 +498,9 @@ function EditorCore({
       editorRef.current = ed;
       const payload = buildPayloadFromEditor(ed);
       if (!payload || payload.content_json === lastSavedJsonRef.current) return;
-      if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
-      saveTimeoutRef.current = setTimeout(() => {
-        if (noteIdRef.current === activeId) persistPayload(payload);
+      if (contentSaveTimeoutRef.current) clearTimeout(contentSaveTimeoutRef.current);
+      contentSaveTimeoutRef.current = setTimeout(() => {
+        if (noteIdRef.current === activeId) persistPayload(payload, activeId);
       }, 800);
     }
   }, [note?.id]);
@@ -427,11 +555,15 @@ function EditorCore({
   const handleTitleChange = (e) => {
     const val = e.target.value;
     setTitle(val);
-    if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
-    saveTimeoutRef.current = setTimeout(() => {
-      if (note && onUpdateNote) {
-        onUpdateNote(note.id, { title: val });
-      }
+    pendingTitleRef.current = val;
+    const activeId = note?.id;
+    if (titleSaveTimeoutRef.current) clearTimeout(titleSaveTimeoutRef.current);
+    titleSaveTimeoutRef.current = setTimeout(() => {
+      titleSaveTimeoutRef.current = null;
+      if (pendingTitleRef.current == null || !activeId || !onUpdateNoteRef.current) return;
+      const title = pendingTitleRef.current;
+      pendingTitleRef.current = null;
+      onUpdateNoteRef.current(activeId, { title });
     }, 600);
   };
 
@@ -485,28 +617,62 @@ function EditorCore({
     input.click();
   };
 
+  const showAiResultTip = (message) => {
+    setIsAIAnalyzing(false);
+    setAiActionTip(message);
+    if (aiTipTimerRef.current) clearTimeout(aiTipTimerRef.current);
+    aiTipTimerRef.current = setTimeout(() => setAiActionTip(''), 4000);
+  };
+
+  const cancelAIAction = () => {
+    aiAbortRef.current?.abort();
+    showAiResultTip('已取消 AI 生成，原文未改动');
+  };
+
+  const applyEditorHtml = (ed, html) => {
+    if (!ed || ed.isDestroyed || !html) return null;
+    ed.commands.setContent(html);
+    return buildPayloadFromEditor(ed);
+  };
+
   // 快捷 AI 操作
   const handleRunAIAction = async (action) => {
-    if (!editor || editor.isDestroyed || !note) return;
-    const contentText = editor.getText();
-    if (!contentText.trim()) {
+    const ed = editorRef.current || editor;
+    if (!ed || ed.isDestroyed || !note) return;
+    const contentText = ed.getText();
+    if (!contentText.trim() && action !== 'continue') {
       alert('当前笔记暂无文字内容，无法进行 AI 分析。');
       return;
     }
+    aiAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
+    const requestId = ++aiReqRef.current;
+    const label = AI_ACTION_LABELS[action] || '处理';
+    const insertAtCursor = Boolean(ed.isFocused);
+    const cursorPos = ed.state.selection?.to ?? ed.state.doc.content.size;
+    const activeId = note.id;
     setIsAIAnalyzing(true);
-    setAiActionTip(`正在执行 AI ${action === 'expand' ? '深度扩写' : action === 'summary' ? '智能摘要' : action === 'polish' ? '润色优化' : '提炼标签'}...`);
+    setAiActionTip(`正在执行 AI ${label}...`);
 
+    let streamFailed = false;
     try {
       let accumulatedText = '';
       await streamAIAnalyze(
-        { content: contentText, action },
+        { content: contentText, action, signal: controller.signal },
         (chunk) => {
+          if (requestId !== aiReqRef.current) return;
           accumulatedText += chunk;
-          setAiActionTip(`🌊 正在流式生成 AI ${action === 'expand' ? '扩写' : action === 'summary' ? '摘要' : action === 'polish' ? '润色' : '标签'} (${accumulatedText.length} 字)...`);
+          setAiActionTip(`正在流式生成 AI ${label}（${accumulatedText.length} 字）...`);
         },
         () => {
+          if (requestId !== aiReqRef.current || streamFailed || controller.signal.aborted) return;
+          const live = editorRef.current;
           const resText = accumulatedText.trim();
-          if (!resText || !editor || editor.isDestroyed) return;
+          if (!resText || !live || live.isDestroyed) {
+            showAiResultTip(resText ? '编辑器已关闭，未改写正文' : 'AI 未返回内容，已保留原笔记正文');
+            return;
+          }
 
           if (action === 'extract_tags') {
             const parsed = parseTagsFromAIResponse(resText);
@@ -514,45 +680,93 @@ function EditorCore({
               const currentTags = getInitialTags();
               const merged = Array.from(new Set([...currentTags, ...parsed]));
               setTags(merged);
-              if (onUpdateNote) onUpdateNote(note.id, { tags: merged });
-              setAiActionTip(`✅ 已提炼并关联 ${parsed.length} 个新标签：${parsed.join('、')}`);
-              setTimeout(() => setAiActionTip(''), 4000);
+              if (onUpdateNoteRef.current) onUpdateNoteRef.current(activeId, { tags: merged });
+              showAiResultTip(`已提炼并关联 ${parsed.length} 个新标签：${parsed.join('、')}`);
             } else {
-              setAiActionTip(`⚠️ 未能从 AI 返回结果中解析出标签`);
-              setTimeout(() => setAiActionTip(''), 4000);
+              showAiResultTip('未能从 AI 返回结果中解析出标签，正文未改动');
             }
-          } else if (action === 'expand') {
-            editor.commands.setContent(markdownToRichHTML(resText));
-            const payload = buildPayloadFromEditor(editor);
-            if (onUpdateNote && payload) onUpdateNote(note.id, payload);
-          } else if (action === 'polish') {
-            editor.commands.setContent(markdownToRichHTML(resText));
-            const payload = buildPayloadFromEditor(editor);
-            if (onUpdateNote && payload) onUpdateNote(note.id, payload);
-          } else if (action === 'summary') {
-            editor.chain().focus().insertContent(`\n\n<blockquote><p>🤖 <strong>AI 核心要点总结：</strong><br/>${resText.replace(/\n/g, '<br/>')}</p></blockquote>\n\n`).run();
-            const payload = buildPayloadFromEditor(editor);
-            if (onUpdateNote && payload) onUpdateNote(note.id, { ...payload, summary: resText.slice(0, 150) });
+            return;
+          }
+
+          if (action === 'continue') {
+            const html = markdownToRichHTML(resText);
+            if (!html) {
+              showAiResultTip('AI 未返回可插入内容，已保留原笔记正文');
+              return;
+            }
+            if (insertAtCursor) {
+              const pos = Math.min(cursorPos, live.state.doc.content.size);
+              live.chain().focus().insertContentAt(pos, html).run();
+            } else {
+              live.chain().focus('end').insertContent(html).run();
+            }
+            const payload = buildPayloadFromEditor(live);
+            if (payload) persistPayload(payload, activeId);
+            showAiResultTip('AI 续写已插入并保存');
+            return;
+          }
+
+          if (action === 'summary') {
+            const summaryHtml = markdownToRichHTML(resText);
+            if (!summaryHtml) {
+              showAiResultTip('AI 未返回摘要，已保留原笔记正文');
+              return;
+            }
+            live.chain().focus('end').insertContent(`<blockquote><p><strong>AI 核心要点总结</strong></p>${summaryHtml}</blockquote>`).run();
+            const payload = buildPayloadFromEditor(live);
+            if (payload && onUpdateNoteRef.current) {
+              onUpdateNoteRef.current(activeId, { ...payload, summary: resText.replace(/<[^>]+>/g, '').slice(0, 150) });
+              lastSavedJsonRef.current = payload.content_json;
+            }
+            showAiResultTip('AI 摘要已追加到文末');
+            return;
+          }
+
+          if (AI_REPLACE_ACTIONS.has(action)) {
+            const html = markdownToRichHTML(resText);
+            if (!html || html === '<p></p>') {
+              showAiResultTip('AI 返回为空，已保留原笔记正文');
+              return;
+            }
+            const payload = applyEditorHtml(live, html);
+            if (payload) persistPayload(payload, activeId);
+            showAiResultTip(`AI ${label}已写回正文并保存`);
           }
         },
         (err) => {
-          alert('AI 流式处理失败: ' + err.message);
+          if (requestId !== aiReqRef.current || controller.signal.aborted || err?.name === 'AbortError') return;
+          streamFailed = true;
+          showAiResultTip(`AI ${label}失败：${err?.message || '流出错'}。原文未改动`);
         }
       );
     } catch (err) {
-      alert('AI 处理失败: ' + (err.response?.data?.detail || err.message));
+      if (err?.name === 'AbortError' || controller.signal.aborted) return;
+      showAiResultTip(`AI 处理失败：${err.response?.data?.detail || err.message || '未知错误'}。原文未改动`);
     } finally {
-      setIsAIAnalyzing(false);
-      setAiActionTip('');
+      if (requestId === aiReqRef.current && !controller.signal.aborted) {
+        setIsAIAnalyzing(false);
+      }
     }
   };
 
-  // 导出为 Word 文档
-  const handleExportWord = () => {
+  const handleExport = async (format) => {
     if (!note) return;
-    window.location.href = `/api/notes/${note.id}/export/docx`;
-    setExportSuccessTip(true);
-    setTimeout(() => setExportSuccessTip(false), 4000);
+    setShowExportMenu(false);
+    try {
+      await exportNoteFile(note.id, format, unlockTokenRef.current);
+      setExportSuccessTip(format);
+      setTimeout(() => setExportSuccessTip(false), 4000);
+    } catch (err) {
+      const status = err.response?.status;
+      const detail = err.response?.data?.detail || err.message || '导出失败';
+      if (status === 403) {
+        alert(typeof detail === 'string' ? detail : '笔记仍处于锁定状态，请重新解锁后再导出');
+      } else if (status === 429) {
+        alert(typeof detail === 'string' ? detail : '导出过于频繁，请稍后再试');
+      } else {
+        alert(typeof detail === 'string' ? detail : '导出失败');
+      }
+    }
   };
 
   const handleLockModalConfirm = async (password) => {
@@ -715,42 +929,28 @@ function EditorCore({
             {showExportMenu && (
               <div className="absolute flex flex-col right-0 top-full mt-1 bg-white dark:bg-gray-800 shadow-2xl border border-gray-200 dark:border-gray-700 rounded-lg overflow-hidden z-50 w-32 py-1 animate-fadeIn">
                 <button
-                  onClick={() => {
-                    window.location.href = `/api/notes/${note.id}/export/docx`;
-                    setExportSuccessTip(true);
-                    setTimeout(() => setExportSuccessTip(false), 4000);
-                    setShowExportMenu(false);
-                  }}
+                  onClick={() => handleExport('docx')}
                   className="px-3 py-2 text-left text-xs text-gray-700 dark:text-gray-200 hover:bg-blue-50 dark:hover:bg-gray-700 hover:text-blue-600 transition flex items-center space-x-1.5"
                 >
                   <span>📄</span>
                   <span>Word (.docx)</span>
                 </button>
                 <button
-                  onClick={() => {
-                    window.location.href = `/api/notes/${note.id}/export/md`;
-                    setShowExportMenu(false);
-                  }}
+                  onClick={() => handleExport('md')}
                   className="px-3 py-2 text-left text-xs text-gray-700 dark:text-gray-200 hover:bg-blue-50 dark:hover:bg-gray-700 hover:text-blue-600 transition flex items-center space-x-1.5"
                 >
                   <span>📝</span>
                   <span>Markdown</span>
                 </button>
                 <button
-                  onClick={() => {
-                    window.location.href = `/api/notes/${note.id}/export/html`;
-                    setShowExportMenu(false);
-                  }}
+                  onClick={() => handleExport('html')}
                   className="px-3 py-2 text-left text-xs text-gray-700 dark:text-gray-200 hover:bg-blue-50 dark:hover:bg-gray-700 hover:text-blue-600 transition flex items-center space-x-1.5"
                 >
                   <span>🌐</span>
                   <span>HTML</span>
                 </button>
                 <button
-                  onClick={() => {
-                    window.location.href = `/api/notes/${note.id}/export/txt`;
-                    setShowExportMenu(false);
-                  }}
+                  onClick={() => handleExport('txt')}
                   className="px-3 py-2 text-left text-xs text-gray-700 dark:text-gray-200 hover:bg-blue-50 dark:hover:bg-gray-700 hover:text-blue-600 transition flex items-center space-x-1.5"
                 >
                   <span>📄</span>
@@ -768,16 +968,16 @@ function EditorCore({
           <div className="absolute bottom-0 left-0 right-0 bg-white dark:bg-[#1C1C1E] rounded-t-2xl p-3 pb-8" onClick={(e) => e.stopPropagation()}>
             <div className="text-center text-sm font-semibold py-2">导出笔记</div>
             {[
-              ['Word (.docx)', `/api/notes/${note.id}/export/docx`],
-              ['Markdown', `/api/notes/${note.id}/export/md`],
-              ['HTML', `/api/notes/${note.id}/export/html`],
-              ['纯文本', `/api/notes/${note.id}/export/txt`]
-            ].map(([label, href]) => (
+              ['Word (.docx)', 'docx'],
+              ['Markdown', 'md'],
+              ['HTML', 'html'],
+              ['纯文本', 'txt']
+            ].map(([label, format]) => (
               <button
                 key={label}
                 type="button"
                 className="w-full text-left px-4 py-3.5 text-[16px] rounded-xl active:bg-gray-100 dark:active:bg-gray-800"
-                onClick={() => { window.location.href = href; setShowExportMenu(false); }}
+                onClick={() => handleExport(format)}
               >
                 {label}
               </button>
@@ -791,15 +991,25 @@ function EditorCore({
         <div className="bg-green-50 dark:bg-green-950/50 text-green-700 dark:text-green-300 text-xs px-4 py-1.5 flex items-center justify-between border-b border-green-200 dark:border-green-800 animate-fadeIn">
           <div className="flex items-center space-x-1.5">
             <Check className="w-3.5 h-3.5" />
-            <span>Word 文档已下载，并已同步保存在本地磁盘: <span className="font-mono font-bold">./data/uploads/exports/</span></span>
+            <span>文件已开始下载（{exportSuccessTip}），并已同步保存在本地磁盘: <span className="font-mono font-bold">./data/uploads/exports/</span></span>
           </div>
         </div>
       )}
 
-      {/* AI 分析中提示 */}
       {isAIAnalyzing && (
-        <div className="bg-purple-50 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300 text-xs px-4 py-1.5 flex items-center space-x-2 border-b border-purple-200 dark:border-purple-800 animate-pulse">
-          <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+        <div className="bg-purple-50 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300 text-xs px-4 py-1.5 flex items-center justify-between border-b border-purple-200 dark:border-purple-800">
+          <div className="flex items-center space-x-2">
+            <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+            <span>{aiActionTip}</span>
+          </div>
+          <button type="button" onClick={cancelAIAction} className="px-2 py-0.5 rounded bg-white/70 dark:bg-gray-800 text-purple-700 dark:text-purple-200">
+            停止
+          </button>
+        </div>
+      )}
+      {!isAIAnalyzing && aiActionTip && (
+        <div className="bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-xs px-4 py-1.5 flex items-center space-x-2 border-b border-emerald-200 dark:border-emerald-800">
+          <Check className="w-3.5 h-3.5" />
           <span>{aiActionTip}</span>
         </div>
       )}

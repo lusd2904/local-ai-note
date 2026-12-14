@@ -1,9 +1,11 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { 
-  Bot, Send, X, Sparkles, Copy, CornerDownLeft, 
-  Trash2, User, Loader2, MessageSquare 
+  Bot, Send, X, Copy, CornerDownLeft, 
+  Trash2, User, Square, Check
 } from 'lucide-react';
 import { streamAIChat } from '../api/client';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 
 export default function AICopilotModal({
   isOpen,
@@ -19,13 +21,38 @@ export default function AICopilotModal({
   ]);
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  const [copiedKey, setCopiedKey] = useState(null);
   const chatBottomRef = useRef(null);
+  const abortRef = useRef(null);
+  const copyTimerRef = useRef(null);
 
   useEffect(() => {
     chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isLoading]);
 
+  useEffect(() => {
+    abortRef.current?.abort();
+    setIsLoading(false);
+  }, [currentNote?.id]);
+
+  useEffect(() => {
+    if (!isOpen) {
+      abortRef.current?.abort();
+      setIsLoading(false);
+    }
+  }, [isOpen]);
+
+  useEffect(() => () => {
+    abortRef.current?.abort();
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+  }, []);
+
   if (!isOpen) return null;
+
+  const stopGeneration = () => {
+    abortRef.current?.abort();
+    setIsLoading(false);
+  };
 
   const handleSend = async (textToSend = null) => {
     const text = textToSend || input;
@@ -37,6 +64,9 @@ export default function AICopilotModal({
     const assistantIndex = newMessages.length;
     setMessages([...newMessages, { role: 'assistant', content: '' }]);
     if (!textToSend) setInput('');
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     setIsLoading(true);
 
     try {
@@ -45,7 +75,8 @@ export default function AICopilotModal({
         {
           note_title: currentNote?.title,
           note_content: currentNote?.content,
-          messages: newMessages.map(m => ({ role: m.role, content: m.content }))
+          messages: newMessages.map(m => ({ role: m.role, content: m.content })),
+          signal: controller.signal
         },
         (chunk) => {
           accumulated += chunk;
@@ -61,6 +92,7 @@ export default function AICopilotModal({
           setIsLoading(false);
         },
         (err) => {
+          if (err?.name === 'AbortError' || controller.signal.aborted) return;
           setMessages(prev => {
             const next = [...prev];
             if (next[assistantIndex]) {
@@ -72,6 +104,7 @@ export default function AICopilotModal({
         }
       );
     } catch (err) {
+      if (err?.name === 'AbortError' || controller.signal.aborted) return;
       setMessages(prev => {
         const next = [...prev];
         if (next[assistantIndex]) {
@@ -83,9 +116,15 @@ export default function AICopilotModal({
     }
   };
 
-  const handleCopy = (text) => {
-    navigator.clipboard.writeText(text);
-    alert('已复制到剪贴板！');
+  const handleCopy = async (text, key) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedKey(null), 2000);
+    } catch (err) {
+      setCopiedKey(null);
+    }
   };
 
   const clearHistory = () => {
@@ -166,29 +205,33 @@ export default function AICopilotModal({
               </div>
 
               <div
-                className={`max-w-[90%] p-3 rounded-2xl leading-relaxed whitespace-pre-wrap ${
+                className={`max-w-[90%] p-3 rounded-2xl leading-relaxed ${
                   isUser
-                    ? 'bg-blue-500 text-white rounded-br-none shadow-sm'
+                    ? 'bg-blue-500 text-white rounded-br-none shadow-sm whitespace-pre-wrap'
                     : 'bg-gray-100 dark:bg-gray-700 text-gray-800 dark:text-gray-200 rounded-bl-none'
                 }`}
               >
-                {m.content || (isLoading && idx === messages.length - 1 ? (
+                {isUser ? m.content : (m.content ? (
+                  <div className="prose prose-sm dark:prose-invert max-w-none prose-p:my-1 prose-pre:bg-gray-900">
+                    <ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown>
+                  </div>
+                ) : (isLoading && idx === messages.length - 1 ? (
                   <span className="flex items-center space-x-1 text-gray-400">
                     <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-pulse" />
                     <span>正在深度思考与流式吐字...</span>
                   </span>
-                ) : '')}
+                ) : ''))}
               </div>
 
               {/* 助理消息的操作栏 */}
               {!isUser && m.content && (
                 <div className="flex items-center space-x-2 text-[10px] text-gray-400 pt-0.5 px-1">
                   <button
-                    onClick={() => handleCopy(m.content)}
+                    onClick={() => handleCopy(m.content, idx)}
                     className="hover:text-blue-500 flex items-center space-x-0.5"
                   >
-                    <Copy className="w-2.5 h-2.5" />
-                    <span>复制</span>
+                    {copiedKey === idx ? <Check className="w-2.5 h-2.5 text-emerald-500" /> : <Copy className="w-2.5 h-2.5" />}
+                    <span>{copiedKey === idx ? '已复制' : '复制'}</span>
                   </button>
                   {onInsertToNote && (
                     <button
@@ -224,17 +267,24 @@ export default function AICopilotModal({
             disabled={isLoading}
             className="w-full bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-xl pl-3 pr-10 py-2.5 text-xs text-gray-800 dark:text-gray-200 focus:outline-none focus:border-blue-500 transition shadow-inner"
           />
-          <button
-            type="submit"
-            disabled={!input.trim() || isLoading}
-            className="absolute right-1.5 p-1.5 bg-blue-500 text-white rounded-lg hover:bg-blue-600 disabled:opacity-40 transition"
-          >
-            {isLoading ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
+          {isLoading ? (
+            <button
+              type="button"
+              onClick={stopGeneration}
+              className="absolute right-1.5 p-1.5 bg-red-500 text-white rounded-lg hover:bg-red-600 transition"
+              title="停止生成"
+            >
+              <Square className="w-3.5 h-3.5 fill-current" />
+            </button>
+          ) : (
+            <button
+              type="submit"
+              disabled={!input.trim()}
+              className="absolute right-1.5 p-1.5 bg-blue-500 text-white rounded-lg hover:bg-blue-600 disabled:opacity-40 transition"
+            >
               <Send className="w-3.5 h-3.5" />
-            )}
-          </button>
+            </button>
+          )}
         </form>
       </div>
     </aside>

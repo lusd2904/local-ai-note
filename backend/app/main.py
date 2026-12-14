@@ -2,7 +2,8 @@ import json
 import logging
 from pathlib import Path
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
+from sqlalchemy import text
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from .config import settings, UPLOAD_DIR, AUDIO_DIR, IMAGES_DIR
@@ -16,36 +17,6 @@ logger = logging.getLogger(__name__)
 # 创建数据库表与查询索引
 Base.metadata.create_all(bind=engine)
 ensure_indexes()
-
-app = FastAPI(
-    title="Local AI Note API",
-    description="macOS 本地私有 AI 智能笔记与语音分析系统",
-    version=settings.VERSION
-)
-
-# CORS 跨域配置（M3: 限制为本地与局域网移动端前端访问）
-app.add_middleware(
-    CORSMiddleware,
-    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:\d+)?$",
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# 挂载本地上传的静态音频与图片文件
-app.mount("/api/uploads/audio", StaticFiles(directory=str(AUDIO_DIR)), name="audio_files")
-app.mount("/api/uploads/images", StaticFiles(directory=str(IMAGES_DIR)), name="image_files")
-
-# 注册路由
-app.include_router(notebooks.router)
-app.include_router(notes.router)
-app.include_router(databases.router)
-app.include_router(memos.router)
-app.include_router(audio.router)
-app.include_router(ai.router)
-app.include_router(upload.router)
-app.include_router(sync.router)
-app.include_router(system.router)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -118,8 +89,49 @@ async def lifespan(app: FastAPI):
         db.close()
     yield
 
-app.router.lifespan_context = lifespan
+app = FastAPI(
+    title="Local AI Note API",
+    description="macOS 本地私有 AI 智能笔记与语音分析系统",
+    version=settings.VERSION,
+    lifespan=lifespan
+)
+
+# CORS 跨域配置（M3: 限制为本地与局域网移动端前端访问）
+app.add_middleware(
+    CORSMiddleware,
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:\d+)?$",
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["X-Note-Unlock-Token"],
+)
+
+# 挂载本地上传的静态音频与图片文件
+app.mount("/api/uploads/audio", StaticFiles(directory=str(AUDIO_DIR)), name="audio_files")
+app.mount("/api/uploads/images", StaticFiles(directory=str(IMAGES_DIR)), name="image_files")
+
+# 注册路由
+app.include_router(notebooks.router)
+app.include_router(notes.router)
+app.include_router(databases.router)
+app.include_router(memos.router)
+app.include_router(audio.router)
+app.include_router(ai.router)
+app.include_router(upload.router)
+app.include_router(sync.router)
+app.include_router(system.router)
+
+
 
 @app.get("/")
 def root():
     return {"status": "running", "service": "Local AI Note API", "version": settings.VERSION}
+
+@app.get("/api/health")
+def health():
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        return {"status": "ok", "database": "ok"}
+    except Exception:
+        raise HTTPException(503, "数据库连接不可用")

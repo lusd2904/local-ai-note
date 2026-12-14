@@ -6,10 +6,50 @@ import {
   Radio
 } from 'lucide-react';
 import { 
-  getAudioRecords, uploadAudio, processAudio, 
+  getAudioRecords, getAudioRecord, uploadAudio, processAudio, 
   convertAudioToNote, deleteAudioRecord 
 } from '../api/client';
 import { notify } from '../utils/notify';
+
+const ACTIVE_AUDIO_STATUSES = new Set(['processing', 'transcribing', 'analyzing']);
+
+function asText(value) {
+  if (value == null) return '';
+  if (typeof value === 'string' || typeof value === 'number') return String(value);
+  if (typeof value === 'object') return value.task || value.text || value.title || value.name || '';
+  return '';
+}
+
+function normalizeMinutes(raw) {
+  let data = raw;
+  if (typeof raw === 'string') {
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      data = {};
+    }
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) data = {};
+  const actionItems = (Array.isArray(data.action_items) ? data.action_items : []).map((item) => {
+    if (typeof item === 'string' || typeof item === 'number') return String(item);
+    if (item && typeof item === 'object') {
+      const task = item.task || item.text || item.title || '';
+      const extra = [item.assignee, item.due_date].filter(Boolean).join(' · ');
+      if (task && extra) return `${task} — ${extra}`;
+      return task || extra;
+    }
+    return '';
+  }).filter(Boolean);
+  const decisions = data.key_decisions || data.key_points || [];
+  const agenda = data.agenda_breakdown || [];
+  return {
+    title: asText(data.title),
+    overview: asText(data.overview || data.summary),
+    keyDecisions: (Array.isArray(decisions) ? decisions : []).map(asText).filter(Boolean),
+    agenda: (Array.isArray(agenda) ? agenda : []).map(asText).filter(Boolean),
+    actionItems
+  };
+}
 
 export default function AudioStudio({ onNoteCreated }) {
   const [records, setRecords] = useState([]);
@@ -25,6 +65,8 @@ export default function AudioStudio({ onNoteCreated }) {
   const [playbackRate, setPlaybackRate] = useState(1.0);
 
   const mediaRecorderRef = useRef(null);
+  const mediaStreamRef = useRef(null);
+  const statusMemoryRef = useRef({});
   const audioChunksRef = useRef([]);
   const timerRef = useRef(null);
   const audioContextRef = useRef(null);
@@ -47,13 +89,64 @@ export default function AudioStudio({ onNoteCreated }) {
     }
   };
 
+  const releaseMic = () => {
+    const stream = mediaStreamRef.current;
+    if (!stream) return;
+    stream.getTracks().forEach((track) => {
+      try { track.stop(); } catch (e) { /* 音轨可能已经停止 */ }
+    });
+    mediaStreamRef.current = null;
+  };
+
   useEffect(() => {
     loadRecords();
     return () => {
       if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
-      if (audioContextRef.current) audioContextRef.current.close();
+      if (audioContextRef.current) audioContextRef.current.close().catch(() => {});
+      const recorder = mediaRecorderRef.current;
+      if (recorder && recorder.state !== 'inactive') {
+        try { recorder.stop(); } catch (e) { /* 卸载时录音器可能已结束 */ }
+      }
+      releaseMic();
     };
   }, []);
+
+  useEffect(() => {
+    const ids = new Set();
+    records.forEach((record) => {
+      if (statusMemoryRef.current[record.id] === undefined) {
+        statusMemoryRef.current[record.id] = record.status;
+      }
+      if (ACTIVE_AUDIO_STATUSES.has(record.status)) ids.add(record.id);
+    });
+    if (selectedRecord && ACTIVE_AUDIO_STATUSES.has(selectedRecord.status)) {
+      ids.add(selectedRecord.id);
+    }
+    if (ids.size === 0) return undefined;
+    let cancelled = false;
+    const poll = async () => {
+      for (const id of ids) {
+        try {
+          const updated = await getAudioRecord(id);
+          if (cancelled || !updated) continue;
+          const previous = statusMemoryRef.current[id];
+          statusMemoryRef.current[id] = updated.status;
+          setRecords((list) => list.map((item) => (item.id === id ? { ...item, ...updated } : item)));
+          setSelectedRecord((current) => (current?.id === id ? { ...current, ...updated } : current));
+          if (ACTIVE_AUDIO_STATUSES.has(previous) && updated.status === 'completed') {
+            notify('录音分析完成', updated.file_name || updated.filename || '已生成转写与纪要');
+          }
+        } catch (err) {
+          console.warn('轮询录音状态失败', err);
+        }
+      }
+    };
+    const timer = setInterval(poll, 2000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [records, selectedRecord]);
 
   // 录音计时器
   useEffect(() => {
@@ -88,6 +181,7 @@ export default function AudioStudio({ onNoteCreated }) {
         alert('未能获取到麦克风音频流');
         return;
       }
+      mediaStreamRef.current = stream;
 
       // 实时音频音量分析器 (用来反馈给用户麦克风正在正常拾音)
       try {
@@ -138,30 +232,34 @@ export default function AudioStudio({ onNoteCreated }) {
       };
 
       recorder.onstop = async () => {
-        if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
-        if (audioContextRef.current) {
-          audioContextRef.current.close().catch(() => {});
-          audioContextRef.current = null;
+        try {
+          if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
+          if (audioContextRef.current) {
+            audioContextRef.current.close().catch(() => {});
+            audioContextRef.current = null;
+          }
+          setVolumeLevel(0);
+
+          // 等待最后一帧切片数据到达
+          await new Promise(r => setTimeout(r, 200));
+          releaseMic();
+
+          const totalBytes = audioChunksRef.current.reduce((acc, chunk) => acc + chunk.size, 0);
+          if (totalBytes === 0) {
+            alert('未能采集到有效音频数据，请确认麦克风是否正常输入。');
+            return;
+          }
+
+          const actualMime = mimeType || recorder.mimeType || 'audio/webm';
+          const ext = actualMime.includes('mp4') ? 'mp4' : 'webm';
+          const audioBlob = new Blob(audioChunksRef.current, { type: actualMime });
+          const nowStr = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+          const file = new File([audioBlob], `本地录音_${nowStr}.${ext}`, { type: actualMime });
+
+          await handleUploadFile(file);
+        } finally {
+          releaseMic();
         }
-        setVolumeLevel(0);
-
-        // 等待最后一帧切片数据到达
-        await new Promise(r => setTimeout(r, 200));
-
-        const totalBytes = audioChunksRef.current.reduce((acc, chunk) => acc + chunk.size, 0);
-        if (totalBytes === 0) {
-          alert('未能采集到有效音频数据，请确认麦克风是否正常输入。');
-          return;
-        }
-
-        const actualMime = mimeType || recorder.mimeType || 'audio/webm';
-        const ext = actualMime.includes('mp4') ? 'mp4' : 'webm';
-        const audioBlob = new Blob(audioChunksRef.current, { type: actualMime });
-        const nowStr = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-        const file = new File([audioBlob], `本地录音_${nowStr}.${ext}`, { type: actualMime });
-
-        await handleUploadFile(file);
-        stream.getTracks().forEach(track => track.stop());
       };
 
       // 每 250ms 切片产生一次数据，确保数据实时写入
@@ -174,14 +272,18 @@ export default function AudioStudio({ onNoteCreated }) {
 
   // 停止录音
   const stopRecording = () => {
-    if (mediaRecorderRef.current && isRecording) {
+    const recorder = mediaRecorderRef.current;
+    if (recorder && recorder.state !== 'inactive') {
       try {
-        mediaRecorderRef.current.stop();
+        recorder.stop();
       } catch (e) {
         console.error(e);
+        releaseMic();
       }
-      setIsRecording(false);
+    } else {
+      releaseMic();
     }
+    setIsRecording(false);
   };
 
   // 上传文件并处理
@@ -208,11 +310,19 @@ export default function AudioStudio({ onNoteCreated }) {
 
   // 重新触发分析
   const handleReprocess = async (id) => {
+    statusMemoryRef.current[id] = 'processing';
+    setRecords((list) => list.map((item) => (item.id === id ? { ...item, status: 'processing', error_msg: '' } : item)));
+    setSelectedRecord((current) => (current?.id === id ? { ...current, status: 'processing', error_msg: '' } : current));
     try {
       const updated = await processAudio(id);
+      const previous = 'processing';
+      statusMemoryRef.current[id] = updated?.status || previous;
       setSelectedRecord(updated);
       await loadRecords();
-      notify('录音分析完成', updated.file_name || '已生成转写与纪要');
+      if (previous && ACTIVE_AUDIO_STATUSES.has(previous) && updated?.status === 'completed') {
+        statusMemoryRef.current[id] = 'completed';
+        notify('录音分析完成', updated.file_name || updated.filename || '已生成转写与纪要');
+      }
     } catch (err) {
       alert('分析失败: ' + (err.response?.data?.detail || err.message));
     }
@@ -278,12 +388,7 @@ export default function AudioStudio({ onNoteCreated }) {
     }
   };
 
-  let minutesData = {};
-  try {
-    minutesData = selectedRecord?.ai_summary ? JSON.parse(selectedRecord.ai_summary) : {};
-  } catch {
-    minutesData = {};
-  }
+  const minutesData = normalizeMinutes(selectedRecord?.ai_summary);
 
   return (
     <div className="audio-studio-root flex-1 bg-gray-50 dark:bg-gray-900 flex h-screen overflow-hidden">
@@ -389,8 +494,8 @@ export default function AudioStudio({ onNoteCreated }) {
 
                   <div className="flex items-center space-x-1">
                     {r.status === 'completed' && <CheckCircle className="w-3.5 h-3.5 text-green-500" />}
-                    {r.status === 'processing' && <RefreshCw className="w-3.5 h-3.5 text-blue-500 animate-spin" />}
-                    {r.status === 'failed' && <AlertCircle className="w-3.5 h-3.5 text-red-500" />}
+                    {ACTIVE_AUDIO_STATUSES.has(r.status) && <RefreshCw className="w-3.5 h-3.5 text-blue-500 animate-spin" />}
+                    {(r.status === 'failed' || r.status === 'error') && <AlertCircle className="w-3.5 h-3.5 text-red-500" />}
                     <button
                       onClick={(e) => {
                         e.stopPropagation();
@@ -517,37 +622,77 @@ export default function AudioStudio({ onNoteCreated }) {
                 </button>
               </div>
 
-              {minutesData.summary && (
+              {ACTIVE_AUDIO_STATUSES.has(selectedRecord.status) && (
+                <div className="p-3 rounded-lg bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 text-xs flex items-center space-x-2">
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  <span>
+                    {selectedRecord.status === 'transcribing' ? '正在转写录音…' : selectedRecord.status === 'analyzing' ? '正在生成纪要…' : '正在处理录音…'}
+                  </span>
+                </div>
+              )}
+
+              {(selectedRecord.status === 'error' || selectedRecord.status === 'failed') && (
+                <div className="p-3 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-100 dark:border-red-900/50 text-xs text-red-700 dark:text-red-300 space-y-2">
+                  <div className="flex items-start space-x-2">
+                    <AlertCircle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                    <span>{selectedRecord.error_msg || '录音分析失败，请稍后重试。'}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleReprocess(selectedRecord.id)}
+                    className="px-2 py-1 rounded bg-white dark:bg-gray-800 text-red-600 dark:text-red-300"
+                  >
+                    重新分析
+                  </button>
+                </div>
+              )}
+
+              {minutesData.title && (
+                <h5 className="text-sm font-bold text-gray-800 dark:text-gray-100">{minutesData.title}</h5>
+              )}
+
+              {minutesData.overview && (
                 <div className="p-4 rounded-xl bg-purple-50 dark:bg-purple-950/40 border border-purple-100 dark:border-purple-900/50 space-y-1.5">
-                  <h5 className="text-xs font-bold text-purple-700 dark:text-purple-300">💡 核心结论与要点</h5>
+                  <h5 className="text-xs font-bold text-purple-700 dark:text-purple-300">核心结论与要点</h5>
                   <p className="text-xs text-purple-900 dark:text-purple-200 leading-relaxed">
-                    {minutesData.summary}
+                    {minutesData.overview}
                   </p>
                 </div>
               )}
 
-              {minutesData.key_points && minutesData.key_points.length > 0 && (
+              {minutesData.keyDecisions.length > 0 && (
                 <div className="space-y-2">
                   <h5 className="text-xs font-bold text-gray-700 dark:text-gray-300 flex items-center space-x-1">
                     <ListOrdered className="w-3.5 h-3.5 text-blue-500" />
                     <span>核心议题与讨论</span>
                   </h5>
                   <ul className="space-y-1.5 text-xs text-gray-600 dark:text-gray-400 list-disc list-inside">
-                    {minutesData.key_points.map((kp, idx) => (
+                    {minutesData.keyDecisions.map((kp, idx) => (
                       <li key={idx} className="leading-relaxed">{kp}</li>
                     ))}
                   </ul>
                 </div>
               )}
 
-              {minutesData.action_items && minutesData.action_items.length > 0 && (
+              {minutesData.agenda.length > 0 && (
+                <div className="space-y-2">
+                  <h5 className="text-xs font-bold text-gray-700 dark:text-gray-300">议程拆解</h5>
+                  <ul className="space-y-1.5 text-xs text-gray-600 dark:text-gray-400 list-disc list-inside">
+                    {minutesData.agenda.map((item, idx) => (
+                      <li key={idx} className="leading-relaxed">{item}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {minutesData.actionItems.length > 0 && (
                 <div className="space-y-2">
                   <h5 className="text-xs font-bold text-gray-700 dark:text-gray-300 flex items-center space-x-1">
                     <CheckSquare className="w-3.5 h-3.5 text-emerald-500" />
                     <span>行动待办清单 (Action Items)</span>
                   </h5>
                   <div className="space-y-1.5">
-                    {minutesData.action_items.map((item, idx) => (
+                    {minutesData.actionItems.map((item, idx) => (
                       <div key={idx} className="p-2 rounded-lg bg-emerald-50/60 dark:bg-emerald-950/30 border border-emerald-100 dark:border-emerald-900/50 text-xs text-emerald-800 dark:text-emerald-300 flex items-center space-x-2">
                         <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
                         <span>{item}</span>

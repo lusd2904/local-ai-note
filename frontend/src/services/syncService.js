@@ -1,6 +1,19 @@
 import axios from 'axios';
 import { localDb } from './localDb';
 
+function normalizeRecord(record) {
+  if (!record || typeof record !== 'object') return record;
+  return localDb.normalizeEntityTimes(record);
+}
+
+function parseSyncInstant(value) {
+  if (!value) return null;
+  const text = String(value);
+  const hasZone = /Z$|[+-]\d{2}:?\d{2}$/.test(text);
+  const date = new Date(hasZone ? text : `${text}Z`);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
 export class SyncService {
   /**
    * 获取当前 Mac 服务端的同步与配对信息 (用于 Mac 端展示配对二维码和 PIN 码)
@@ -81,29 +94,35 @@ export class SyncService {
     const allLocalNotes = await localDb.getNotes({ includeAll: true });
     const localNotebooks = await localDb.getNotebooks();
     const allLocalMemos = await localDb.getMemos({ is_archived: undefined });
+    const pendingDeletions = await localDb.getPendingDeletions();
+    const normalizedLastSync = lastSyncTime ? localDb.normalizeSyncTime(lastSyncTime) : null;
 
     // M2: 如果有上次同步时间，只推送有更新的记录
     let notesToPush = allLocalNotes;
     let notebooksToPush = localNotebooks;
     let memosToPush = allLocalMemos;
-    if (lastSyncTime) {
-      const lastSyncDate = new Date(lastSyncTime);
-      notesToPush = allLocalNotes.filter(n => new Date(n.updated_at) > lastSyncDate);
-      notebooksToPush = localNotebooks.filter(nb => new Date(nb.updated_at) > lastSyncDate);
-      memosToPush = allLocalMemos.filter(m => new Date(m.updated_at) > lastSyncDate);
+    if (normalizedLastSync) {
+      const lastSyncDate = parseSyncInstant(normalizedLastSync);
+      const isNewer = (item) => {
+        const updated = parseSyncInstant(item?.updated_at);
+        return Boolean(updated && lastSyncDate && updated > lastSyncDate);
+      };
+      notesToPush = allLocalNotes.filter(isNewer);
+      notebooksToPush = localNotebooks.filter(isNewer);
+      memosToPush = allLocalMemos.filter(isNewer);
     }
 
     // 2. 发起双向原子同步请求
     const payload = {
-      last_sync_time: lastSyncTime || null,
+      last_sync_time: normalizedLastSync,
       token: token,
-      notebooks: notebooksToPush,
-      notes: notesToPush,
-      memos: memosToPush,
+      notebooks: notebooksToPush.map(normalizeRecord),
+      notes: notesToPush.map(normalizeRecord),
+      memos: memosToPush.map(normalizeRecord),
       audio_records: [],
-      deleted_note_ids: [],
-      deleted_notebook_ids: [],
-      deleted_memo_ids: []
+      deleted_note_ids: pendingDeletions.notes,
+      deleted_notebook_ids: pendingDeletions.notebooks,
+      deleted_memo_ids: pendingDeletions.memos
     };
 
     const res = await axios.post(`${cleanUrl}/api/sync/two-way`, payload, {
@@ -116,7 +135,8 @@ export class SyncService {
     // 3. 将从 Mac 服务端拉取回来的最新变动数据持久化合并到本地 IndexedDB
     if (syncResult && syncResult.status === 'success') {
       await localDb.bulkApplySyncData(syncResult);
-      await localDb.setSyncMeta('last_sync_success_time', new Date().toISOString());
+      await localDb.clearPushedDeletions(pendingDeletions);
+      await localDb.setSyncMeta('last_sync_success_time', localDb.normalizeSyncTime(new Date().toISOString()));
       return syncResult;
     }
 

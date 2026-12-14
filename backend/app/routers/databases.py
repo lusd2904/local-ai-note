@@ -3,7 +3,7 @@ import logging
 from typing import List, Optional
 from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from ..database import get_db
 from ..models import Database, DatabaseRow
 from ..schemas import (
@@ -93,57 +93,65 @@ DEFAULT_VIEWS = [
     }
 ]
 
-DEFAULT_SAMPLE_ROWS = [
-    {
-        "properties": {
-            "col_title": "设计多维数据表架构与交互原型",
-            "col_status": "done",
-            "col_priority": "high",
-            "col_date": datetime.utcnow().strftime("%Y-%m-%d"),
-            "col_tags": ["design", "frontend"],
-            "col_progress": 100
+def default_sample_rows():
+    return [
+        {
+            "properties": {
+                "col_title": "设计多维数据表架构与交互原型",
+                "col_status": "done",
+                "col_priority": "high",
+                "col_date": datetime.utcnow().strftime("%Y-%m-%d"),
+                "col_tags": ["design", "frontend"],
+                "col_progress": 100
+            },
+            "content": "# 多维数据表设计方案\n\n- 采用属性元数据解耦架构\n- 强化前端 60fps 流畅交互与拖拽",
+            "order_index": 1.0
         },
-        "content": "# 多维数据表设计方案\n\n- 采用属性元数据解耦架构\n- 强化前端 60fps 流畅交互与拖拽",
-        "order_index": 1.0
-    },
-    {
-        "properties": {
-            "col_title": "实现 FastAPI 后端数据表与数据行 CRUD",
-            "col_status": "in_progress",
-            "col_priority": "high",
-            "col_date": datetime.utcnow().strftime("%Y-%m-%d"),
-            "col_tags": ["backend"],
-            "col_progress": 70
+        {
+            "properties": {
+                "col_title": "实现 FastAPI 后端数据表与数据行 CRUD",
+                "col_status": "in_progress",
+                "col_priority": "high",
+                "col_date": datetime.utcnow().strftime("%Y-%m-%d"),
+                "col_tags": ["backend"],
+                "col_progress": 70
+            },
+            "content": "### 后端接口\n\n- `/api/databases` 完整端点已就绪",
+            "order_index": 2.0
         },
-        "content": "### 后端接口\n\n- `/api/databases` 完整端点已就绪",
-        "order_index": 2.0
-    },
-    {
-        "properties": {
-            "col_title": "打造 Notion 式看板与行即页面编辑抽屉",
-            "col_status": "todo",
-            "col_priority": "medium",
-            "col_date": datetime.utcnow().strftime("%Y-%m-%d"),
-            "col_tags": ["frontend"],
-            "col_progress": 0
-        },
-        "content": "### 待办要点\n\n- 支持泳道快速流转与富文本沉浸式编辑",
-        "order_index": 3.0
-    }
-]
+        {
+            "properties": {
+                "col_title": "打造 Notion 式看板与行即页面编辑抽屉",
+                "col_status": "todo",
+                "col_priority": "medium",
+                "col_date": datetime.utcnow().strftime("%Y-%m-%d"),
+                "col_tags": ["frontend"],
+                "col_progress": 0
+            },
+            "content": "### 待办要点\n\n- 支持泳道快速流转与富文本沉浸式编辑",
+            "order_index": 3.0
+        }
+    ]
 
+
+def safe_json(value, default):
+    try:
+        parsed = json.loads(value)
+        return parsed if isinstance(parsed, type(default)) else default
+    except (ValueError, TypeError):
+        return default
 
 def _serialize_database_out(db_item: Database) -> dict:
     """序列化 Database 对象"""
-    schema_list = json.loads(db_item.schema_json or "[]")
-    views_list = json.loads(db_item.views_json or "[]")
+    schema_list = safe_json(db_item.schema_json, [])
+    views_list = safe_json(db_item.views_json, [])
     
     rows_out = []
     for r in (db_item.rows or []):
         rows_out.append({
             "id": r.id,
             "database_id": r.database_id,
-            "properties": json.loads(r.properties_json or "{}"),
+            "properties": safe_json(r.properties_json, {}),
             "content": r.content or "",
             "content_json": r.content_json or "",
             "order_index": r.order_index or 0.0,
@@ -172,7 +180,7 @@ def get_databases(
     db: Session = Depends(get_db)
 ):
     """获取数据表列表 (默认获取活跃表，is_archived=True 时获取废纸篓表)"""
-    query = db.query(Database).filter(Database.is_archived == is_archived)
+    query = db.query(Database).options(joinedload(Database.rows)).filter(Database.is_archived == is_archived)
     if notebook_id:
         query = query.filter(Database.notebook_id == notebook_id)
     databases = query.order_by(Database.created_at.asc()).all()
@@ -202,7 +210,7 @@ def create_database(
     db.flush()
 
     if create_samples:
-        for sample in DEFAULT_SAMPLE_ROWS:
+        for sample in default_sample_rows():
             row = DatabaseRow(
                 database_id=new_db.id,
                 properties_json=json.dumps(sample["properties"], ensure_ascii=False),
@@ -314,7 +322,7 @@ def create_database_row(
     return {
         "id": new_row.id,
         "database_id": new_row.database_id,
-        "properties": json.loads(new_row.properties_json or "{}"),
+        "properties": safe_json(new_row.properties_json, {}),
         "content": new_row.content or "",
         "content_json": new_row.content_json or "",
         "order_index": new_row.order_index,
@@ -337,7 +345,7 @@ def update_database_row(
 
     if row_in.properties is not None:
         # 合并更新 properties
-        current_props = json.loads(row.properties_json or "{}")
+        current_props = safe_json(row.properties_json, {})
         current_props.update(row_in.properties)
         row.properties_json = json.dumps(current_props, ensure_ascii=False)
     if row_in.content is not None:
@@ -354,7 +362,7 @@ def update_database_row(
     return {
         "id": row.id,
         "database_id": row.database_id,
-        "properties": json.loads(row.properties_json or "{}"),
+        "properties": safe_json(row.properties_json, {}),
         "content": row.content or "",
         "content_json": row.content_json or "",
         "order_index": row.order_index,

@@ -10,7 +10,11 @@ function applyMarks(text, marks = []) {
   return t;
 }
 
-function walk(node, listIndex = 0) {
+function childText(node) {
+  return (node?.content || []).map((child) => walk(child)).join('');
+}
+
+function walk(node, ctx = {}) {
   if (!node) return '';
   if (node.type === 'text') return applyMarks(node.text || '', node.marks);
   if (node.type === 'hardBreak') return '\n';
@@ -22,36 +26,43 @@ function walk(node, listIndex = 0) {
   if (node.type === 'horizontalRule') return '---';
 
   const children = node.content || [];
-  const inner = children.map((child, i) => walk(child, i)).join('');
 
   switch (node.type) {
     case 'heading':
-      return `${'#'.repeat(node.attrs?.level || 1)} ${inner}`;
+      return `${'#'.repeat(node.attrs?.level || 1)} ${childText(node)}`;
     case 'paragraph':
-      return inner;
+      return childText(node);
     case 'blockquote':
-      return inner.split('\n').map((line) => `> ${line}`).join('\n');
-    case 'codeBlock':
-      return `\`\`\`\n${inner}\n\`\`\``;
+      return children.map((child) => walk(child)).join('\n').split('\n').map((line) => `> ${line}`).join('\n');
+    case 'codeBlock': {
+      const lang = node.attrs?.language || '';
+      return `\`\`\`${lang}\n${childText(node)}\n\`\`\``;
+    }
     case 'bulletList':
-      return children.map((child) => walk(child)).join('\n');
+      return children.map((child) => walk(child, { parentType: 'bulletList' })).join('\n');
     case 'orderedList':
-      return children.map((child, i) => walk(child, i)).join('\n');
+      return children.map((child, index) => walk(child, { parentType: 'orderedList', index })).join('\n');
     case 'listItem': {
-      const prefix = listIndex >= 0 ? `- ` : '- ';
+      const inner = children.map((child) => walk(child)).join('\n').trim();
+      const prefix = ctx.parentType === 'orderedList' ? `${(ctx.index ?? 0) + 1}. ` : '- ';
       return `${prefix}${inner.replace(/\n/g, '\n  ')}`;
     }
-    case 'table':
-      return children.map((row) => walk(row)).join('\n');
+    case 'table': {
+      const rows = children.map((row) => walk(row));
+      if (!rows.length) return '';
+      const colCount = Math.max(1, (children[0]?.content || []).length);
+      const separator = `| ${Array.from({ length: colCount }, () => '---').join(' | ')} |`;
+      return [rows[0], separator, ...rows.slice(1)].join('\n');
+    }
     case 'tableRow':
-      return `| ${children.map((cell) => walk(cell).replace(/\n/g, ' ')).join(' | ')} |`;
+      return `| ${children.map((cell) => walk(cell).replace(/\n/g, ' ').trim()).join(' | ')} |`;
     case 'tableHeader':
     case 'tableCell':
-      return inner;
+      return childText(node);
     case 'doc':
       return children.map((child) => walk(child)).join('\n\n');
     default:
-      return inner;
+      return children.map((child) => walk(child)).join('');
   }
 }
 

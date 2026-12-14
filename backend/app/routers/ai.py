@@ -1,11 +1,12 @@
 import json
+import time
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 from ..database import get_db
 from ..models import AISetting
-from ..schemas import AIAnalyzeRequest, AIChatRequest, AISettingUpdate, AISettingOut
-from ..services.ai_service import AIService, get_ai_config, get_openai_client
+from ..schemas import AIAnalyzeRequest, AIChatRequest, AISettingUpdate, AISettingOut, AITestConnectionRequest
+from ..services.ai_service import AIService, get_ai_config, call_llm
 
 router = APIRouter(prefix="/api/ai", tags=["AI Copilot & Settings"])
 
@@ -16,7 +17,7 @@ async def analyze_content(data: AIAnalyzeRequest, db: Session = Depends(get_db))
         content=data.content,
         action=data.action,
         target_lang=data.target_lang or "English",
-        db=db
+        db=db, provider=data.provider, model_name=data.model_name
     )
     return {"status": "success", "action": data.action, "result": result}
 
@@ -29,7 +30,7 @@ async def analyze_content_stream(data: AIAnalyzeRequest, db: Session = Depends(g
                 content=data.content,
                 action=data.action,
                 target_lang=data.target_lang or "English",
-                db=db
+                db=db, provider=data.provider, model_name=data.model_name
             ):
                 payload = json.dumps({"chunk": chunk, "done": False}, ensure_ascii=False)
                 yield f"data: {payload}\n\n"
@@ -38,7 +39,8 @@ async def analyze_content_stream(data: AIAnalyzeRequest, db: Session = Depends(g
             err_payload = json.dumps({"error": str(e), "done": True}, ensure_ascii=False)
             yield f"data: {err_payload}\n\n"
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(event_generator(), media_type="text/event-stream", headers={
+        "Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"})
 
 @router.post("/chat")
 async def chat_with_note(data: AIChatRequest, db: Session = Depends(get_db)):
@@ -50,7 +52,7 @@ async def chat_with_note(data: AIChatRequest, db: Session = Depends(get_db)):
         messages=messages_payload,
         note_context=note_ctx,
         audio_context=data.audio_transcript or "",
-        db=db
+        db=db, provider=data.provider, model_name=data.model_name
     )
     return {"status": "success", "reply": reply}
 
@@ -66,7 +68,7 @@ async def chat_with_note_stream(data: AIChatRequest, db: Session = Depends(get_d
                 messages=messages_payload,
                 note_context=note_ctx,
                 audio_context=data.audio_transcript or "",
-                db=db
+                db=db, provider=data.provider, model_name=data.model_name
             ):
                 payload = json.dumps({"chunk": chunk, "done": False}, ensure_ascii=False)
                 yield f"data: {payload}\n\n"
@@ -75,7 +77,8 @@ async def chat_with_note_stream(data: AIChatRequest, db: Session = Depends(get_d
             err_payload = json.dumps({"error": str(e), "done": True}, ensure_ascii=False)
             yield f"data: {err_payload}\n\n"
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(event_generator(), media_type="text/event-stream", headers={
+        "Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"})
 
 DEFAULT_PROVIDERS_CONFIG = {
     "claude": {
@@ -114,7 +117,7 @@ def _is_placeholder_key(key) -> bool:
     text = str(key).strip()
     if text == "":
         return True
-    if text == "***" or "..." in text:
+    if "*" in text or "..." in text or "…" in text:
         return True
     return False
 
@@ -136,26 +139,18 @@ def get_ai_settings(db: Session = Depends(get_db)):
         saved_providers = {}
 
     merged_providers = json.loads(json.dumps(DEFAULT_PROVIDERS_CONFIG))
+    if not isinstance(saved_providers, dict):
+        saved_providers = {}
     for k, v in saved_providers.items():
         if k in merged_providers and isinstance(v, dict):
             merged_providers[k].update(v)
-        elif k not in ("openai", "deepseek") and isinstance(v, dict):
+        elif isinstance(v, dict):
             merged_providers[k] = v
 
-    grok_src = saved_providers.get("grok") if isinstance(saved_providers.get("grok"), dict) else None
-    if not grok_src or not grok_src.get("api_key"):
-        legacy = saved_providers.get("openai") if isinstance(saved_providers.get("openai"), dict) else None
-        if not legacy:
-            legacy = saved_providers.get("deepseek") if isinstance(saved_providers.get("deepseek"), dict) else None
-        if legacy:
-            merged_providers["grok"].update({k: v for k, v in legacy.items() if k not in ("provider", "name")})
-            merged_providers["grok"]["provider"] = "grok"
-            merged_providers["grok"]["name"] = "Grok"
-
-    active_prov = setting.active_provider or setting.provider or "claude"
-    if active_prov in ("openai", "deepseek"):
-        active_prov = "grok"
-    active_cfg = merged_providers.get(active_prov, merged_providers["claude"])
+    active_cfg = get_ai_config(db)
+    active_prov = active_cfg["provider"]
+    # Reflect legacy single-channel settings in the masked channel list as well.
+    merged_providers.setdefault(active_prov, {}).update(active_cfg)
 
     masked_key = ""
     cur_key = active_cfg.get("api_key") or setting.api_key or ""
@@ -212,6 +207,8 @@ def update_ai_settings(data: AISettingUpdate, db: Session = Depends(get_db)):
     except Exception:
         current_providers = {}
 
+    if not isinstance(current_providers, dict):
+        current_providers = {}
     if data.providers_config:
         for k, v in data.providers_config.items():
             if not isinstance(v, dict):
@@ -230,9 +227,7 @@ def update_ai_settings(data: AISettingUpdate, db: Session = Depends(get_db)):
         setting.providers_config = json.dumps(current_providers, ensure_ascii=False)
 
     # 2. 更新当前默认激活渠道
-    active_p = data.active_provider or data.provider
-    if active_p in ("openai", "deepseek"):
-        active_p = "grok"
+    active_p = data.active_provider or data.provider or setting.active_provider or setting.provider or "claude"
     if active_p:
         setting.active_provider = active_p
         setting.provider = active_p
@@ -269,3 +264,38 @@ def update_ai_settings(data: AISettingUpdate, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(setting)
     return {"status": "success", "message": "AI settings updated successfully"}
+
+@router.post("/test-connection")
+async def test_connection(data: AITestConnectionRequest, db: Session = Depends(get_db)):
+    config = get_ai_config(db, data.provider, data.model_name)
+    saved_base_url = (config.get("base_url") or "").strip().rstrip("/")
+    incoming_base_url = data.base_url.strip().rstrip("/") if data.base_url is not None else None
+    base_url_changed = bool(incoming_base_url) and incoming_base_url != saved_base_url
+
+    if base_url_changed and _is_placeholder_key(data.api_key) and config.get("provider") != "ollama":
+        return {
+            "success": False,
+            "provider": config["provider"],
+            "model_name": config["model_name"],
+            "latency_ms": 0,
+            "message": "修改 API Base URL 后请显式填写新的 API Key（安全策略禁止将已保存密钥发送至新地址）",
+        }
+
+    if incoming_base_url:
+        config["base_url"] = data.base_url.strip()
+    for key in ("reasoning_effort", "temperature"):
+        value = getattr(data, key)
+        if value is not None:
+            config[key] = value
+    if not _is_placeholder_key(data.api_key):
+        config["api_key"] = data.api_key
+    start = time.perf_counter()
+    try:
+        await call_llm(messages=[{"role": "user", "content": "Reply OK."}], config=config)
+        success, message = True, "连接成功"
+    except Exception as exc:
+        success, message = False, str(exc)
+        if config.get("api_key"):
+            message = message.replace(config["api_key"], "***")
+    return {"success": success, "provider": config["provider"], "model_name": config["model_name"],
+            "latency_ms": int((time.perf_counter() - start) * 1000), "message": message}

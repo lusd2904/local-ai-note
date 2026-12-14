@@ -1,18 +1,12 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import Sidebar from './components/Sidebar';
 import NoteList from './components/NoteList';
 import Editor from './components/Editor';
-import AudioStudio from './components/AudioStudio';
 import AICopilotModal from './components/AICopilotModal';
-import MindMapModal from './components/MindMapModal';
 import SettingsModal from './components/SettingsModal';
-import SyncModal from './components/SyncModal';
-import GraphViewModal from './components/GraphViewModal';
 import MemoStreamView from './components/MemoStreamView';
 import ActivityHeatmap from './components/ActivityHeatmap';
-import DatabaseContainer from './components/database/DatabaseContainer';
 import ErrorBoundary from './components/ErrorBoundary';
-import AIConsultationView from './components/AIConsultationView';
 import EmbeddedWebAIView from './components/EmbeddedWebAIView';
 import CommandPalette from './components/CommandPalette';
 import MobileShell, { MobileAIHub } from './components/mobile/MobileShell';
@@ -20,10 +14,17 @@ import { useIsPhone } from './hooks/useIsPhone';
 import { 
   getNotebooks, createNotebook, updateNotebook, deleteNotebook,
   getNotes, getNote, getNoteStats, createNote, updateNote, deleteNote, restoreNote, emptyTrash,
-  getAudioRecords, lockNote, unlockNote, verifyNotePassword,
+  getAudioRecords, lockNote, unlockNote, verifyNotePassword, relockNote,
   cloneNote, batchImportNotes, getMemos,
   getDatabases, createDatabase, deleteDatabase, restoreDatabase
 } from './api/client';
+
+const AudioStudio = lazy(() => import('./components/AudioStudio'));
+const MindMapModal = lazy(() => import('./components/MindMapModal'));
+const SyncModal = lazy(() => import('./components/SyncModal'));
+const GraphViewModal = lazy(() => import('./components/GraphViewModal'));
+const DatabaseContainer = lazy(() => import('./components/database/DatabaseContainer'));
+const AIConsultationView = lazy(() => import('./components/AIConsultationView'));
 import { localDb } from './services/localDb';
 import { loadPref, savePref } from './utils/persist';
 import { requestNotifyPermission } from './utils/notify';
@@ -55,6 +56,13 @@ export default function App() {
   const didRestoreRef = useRef(false);
   const currentNoteRef = useRef(null);
   currentNoteRef.current = currentNote;
+  const notesReqSeqRef = useRef(0);
+  const archiveCountRef = useRef(0);
+  const statsNeedArchiveRef = useRef(true);
+  const unlockTokensRef = useRef({});
+  const lockErrorAtRef = useRef(0);
+  const overlayRef = useRef({});
+  const nativeApiRef = useRef({});
 
   // 统计数据
   const [totalCount, setTotalCount] = useState(0);
@@ -69,6 +77,17 @@ export default function App() {
   const [isSyncModalOpen, setIsSyncModalOpen] = useState(false);
   const [isGraphModalOpen, setIsGraphModalOpen] = useState(false);
   const [isHeatmapModalOpen, setIsHeatmapModalOpen] = useState(false);
+  const [unlockTokens, setUnlockTokens] = useState({});
+  unlockTokensRef.current = unlockTokens;
+  overlayRef.current = {
+    palette: isPaletteOpen,
+    ai: isAIChatOpen,
+    mind: isMindMapOpen,
+    settings: isSettingsOpen,
+    sync: isSyncModalOpen,
+    graph: isGraphModalOpen,
+    heat: isHeatmapModalOpen
+  };
 
   // 初始化加载
   useEffect(() => {
@@ -134,6 +153,7 @@ export default function App() {
     }
     try {
       await deleteDatabase(deletedId);
+      statsNeedArchiveRef.current = true;
       await fetchDatabases();
       await fetchNotes();
     } catch (err) {
@@ -148,6 +168,7 @@ export default function App() {
       setCurrentDatabaseId(null);
       setCurrentView('all');
     }
+    statsNeedArchiveRef.current = true;
     await fetchDatabases();
     await fetchNotes();
   };
@@ -219,29 +240,38 @@ export default function App() {
   };
 
   const fetchNotes = async () => {
+    const seq = ++notesReqSeqRef.current;
+    const view = currentView;
+    const notebookId = currentNotebookId;
+    const keyword = searchKeyword;
     try {
       const params = {};
-      if (searchKeyword.trim()) {
-        params.keyword = searchKeyword.trim();
+      if (keyword.trim()) {
+        params.keyword = keyword.trim();
       }
 
-      if (currentView === 'starred') {
+      if (view === 'starred') {
         params.is_starred = true;
-      } else if (currentView === 'trash') {
+      } else if (view === 'trash') {
         params.is_trashed = true;
-      } else if (currentView === 'notebook' && currentNotebookId) {
-        params.notebook_id = currentNotebookId;
+      } else if (view === 'notebook' && notebookId) {
+        params.notebook_id = notebookId;
       }
 
       const noteList = await getNotes(params);
+      if (seq !== notesReqSeqRef.current) return;
       let safeNoteList = Array.isArray(noteList) ? noteList : [];
 
-      // 获取已归档/废纸篓数据表
       let trashedDbs = [];
-      try {
-        trashedDbs = await getDatabases({ is_archived: true });
-      } catch (e) {
-        console.warn('Failed to fetch trashed databases:', e);
+      if (view === 'trash' || statsNeedArchiveRef.current) {
+        try {
+          trashedDbs = await getDatabases({ is_archived: true });
+          if (seq !== notesReqSeqRef.current) return;
+          archiveCountRef.current = (trashedDbs || []).length;
+          statsNeedArchiveRef.current = false;
+        } catch (e) {
+          console.warn('Failed to fetch trashed databases:', e);
+        }
       }
 
       const formattedTrashedDbs = (trashedDbs || []).map(db => ({
@@ -254,7 +284,7 @@ export default function App() {
         tags: ['多维数据表']
       }));
 
-      if (currentView === 'trash') {
+      if (view === 'trash') {
         safeNoteList = [...safeNoteList, ...formattedTrashedDbs];
       }
       setNotes(safeNoteList);
@@ -280,15 +310,19 @@ export default function App() {
 
       try {
         const stats = await getNoteStats();
-        const extraTrash = (trashedDbs || []).length;
+        const extraTrash = archiveCountRef.current;
+        if (seq !== notesReqSeqRef.current) return;
         setTotalCount(stats.total || 0);
         setTrashCount((stats.trash || 0) + extraTrash);
         setStarredCount(stats.starred || 0);
       } catch (e) {
-        setTotalCount(safeNoteList.filter(n => !n.is_trashed).length);
+        if (seq === notesReqSeqRef.current) {
+          setTotalCount(safeNoteList.filter(n => !n.is_trashed).length);
+        }
       }
 
       const nbData = await getNotebooks();
+      if (seq !== notesReqSeqRef.current) return;
       setNotebooks(Array.isArray(nbData) ? nbData : []);
     } catch (err) {
       console.error('Failed to fetch notes:', err);
@@ -361,6 +395,10 @@ export default function App() {
       }
       if (unlockedNotesCache[id]) {
         setCurrentNote(unlockedNotesCache[id]);
+        if (isPhoneRef.current) {
+          setMobilePane('editor');
+          if (!window.history.state?.editor) window.history.pushState({ editor: true }, '');
+        }
         return;
       }
       const fullNote = await getNote(id);
@@ -393,9 +431,35 @@ export default function App() {
     }
   };
 
+  const showProtectedError = (err) => {
+    const status = err?.response?.status;
+    if (status !== 403 && status !== 429) return false;
+    const now = Date.now();
+    if (now - lockErrorAtRef.current < 2500) return true;
+    lockErrorAtRef.current = now;
+    const detail = err.response?.data?.detail;
+    alert(typeof detail === 'string' ? detail : (status === 429 ? '操作过于频繁，请稍后再试' : '笔记仍处于锁定状态或解锁已失效，请重新解锁'));
+    return true;
+  };
+
+  const rememberUnlockToken = (noteId, payload) => {
+    const token = payload?.unlock_token;
+    if (!noteId || !token) return;
+    setUnlockTokens((prev) => ({ ...prev, [noteId]: token }));
+  };
+
+  const forgetUnlockToken = (noteId) => {
+    setUnlockTokens((prev) => {
+      if (!prev[noteId]) return prev;
+      const next = { ...prev };
+      delete next[noteId];
+      return next;
+    });
+  };
+
   const handleUpdateNote = async (id, data) => {
     try {
-      const updated = await updateNote(id, data);
+      const updated = await updateNote(id, data, unlockTokensRef.current[id]);
       setNotes(prev => prev.map(n => n.id === id ? {
         ...n,
         title: updated.title,
@@ -426,7 +490,7 @@ export default function App() {
         return prev;
       });
     } catch (err) {
-      console.error('Failed to auto-save note:', err);
+      if (!showProtectedError(err)) console.error('Failed to auto-save note:', err);
     }
   };
 
@@ -449,6 +513,7 @@ export default function App() {
       const target = notes.find(n => n.id === id);
       if (target?.is_database) {
         await deleteDatabase(id, permanent);
+        statsNeedArchiveRef.current = true;
         await fetchDatabases();
       } else {
         await deleteNote(id, permanent);
@@ -464,6 +529,7 @@ export default function App() {
       const target = notes.find(n => n.id === id);
       if (target?.is_database) {
         await restoreDatabase(id);
+        statsNeedArchiveRef.current = true;
         await fetchDatabases();
       } else {
         await restoreNote(id);
@@ -477,6 +543,7 @@ export default function App() {
   const handleEmptyTrash = async () => {
     try {
       await emptyTrash();
+      statsNeedArchiveRef.current = true;
       await fetchDatabases();
       await fetchNotes();
     } catch (err) {
@@ -490,6 +557,7 @@ export default function App() {
 
   const handleVerifyNotePassword = async (noteId, password) => {
     const fullNote = await verifyNotePassword(noteId, password);
+    rememberUnlockToken(noteId, fullNote);
     setCurrentNote(fullNote);
     setUnlockedNotesCache(prev => ({ ...prev, [noteId]: fullNote }));
     if (!unlockedNoteIds.includes(noteId)) {
@@ -499,7 +567,8 @@ export default function App() {
   };
 
   const handleLockNote = async (noteId, password) => {
-    await lockNote(noteId, password);
+    const locked = await lockNote(noteId, password);
+    rememberUnlockToken(noteId, locked);
     setNotes(notes.map(n => n.id === noteId ? { ...n, is_locked: true, content: '', summary: '🔒 此重要笔记已设置密码锁定保护' } : n));
     setCurrentNote(prev => ({ ...prev, is_locked: true }));
     if (currentNote?.id === noteId) {
@@ -512,7 +581,8 @@ export default function App() {
 
   const handleUnlockNote = async (noteId, password) => {
     const unlocked = await unlockNote(noteId, password);
-    setNotes(notes.map(n => n.id === noteId ? { ...n, ...unlocked, is_locked: false } : n));
+    forgetUnlockToken(noteId);
+    setNotes(prev => prev.map(n => n.id === noteId ? { ...n, ...unlocked, is_locked: false } : n));
     setCurrentNote(unlocked);
     setUnlockedNoteIds(prev => prev.filter(id => id !== noteId));
     setUnlockedNotesCache(prev => {
@@ -523,6 +593,13 @@ export default function App() {
   };
 
   const handleRelockNote = async (noteId) => {
+    const token = unlockTokensRef.current[noteId];
+    forgetUnlockToken(noteId);
+    try {
+      await relockNote(noteId, token);
+    } catch (err) {
+      showProtectedError(err);
+    }
     setUnlockedNoteIds(prev => prev.filter(id => id !== noteId));
     setUnlockedNotesCache(prev => {
       const next = { ...prev };
@@ -558,11 +635,11 @@ export default function App() {
 
   const handleCloneNote = async (id) => {
     try {
-      const cloned = await cloneNote(id);
+      const cloned = await cloneNote(id, unlockTokensRef.current[id]);
       await fetchNotes();
       handleSelectNote(cloned.id);
     } catch (err) {
-      alert('克隆笔记失败: ' + err.message);
+      if (!showProtectedError(err)) alert('克隆笔记失败: ' + (err.response?.data?.detail || err.message));
     }
   };
 
@@ -604,7 +681,9 @@ export default function App() {
       if (e.key === 'Escape' && isPaletteOpen) {
         setIsPaletteOpen(false);
       }
-      if (!meta && !typing && e.key === '/') {
+      const overlays = overlayRef.current;
+      const anyModal = overlays.palette || overlays.ai || overlays.mind || overlays.settings || overlays.sync || overlays.graph || overlays.heat;
+      if (!meta && !typing && e.key === '/' && !anyModal) {
         e.preventDefault();
         setIsPaletteOpen(true);
       }
@@ -613,18 +692,28 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isPaletteOpen, currentView, currentNotebookId]);
 
+  nativeApiRef.current = {
+    newNote: handleCreateNote,
+    focusSearch: () => document.getElementById('note-search-input')?.focus(),
+    openSettings: () => setIsSettingsOpen(true),
+    saveNow: () => window.__noteFlushSave?.(),
+    commandPalette: () => setIsPaletteOpen(true),
+    toggleSidebar: () => setSidebarCollapsed((v) => !v),
+    toggleDark: () => setDarkMode((v) => !v)
+  };
+
   useEffect(() => {
     window.__noteNative = {
-      newNote: () => handleCreateNote(),
-      focusSearch: () => document.getElementById('note-search-input')?.focus(),
-      openSettings: () => setIsSettingsOpen(true),
-      saveNow: () => window.__noteFlushSave?.(),
-      commandPalette: () => setIsPaletteOpen(true),
-      toggleSidebar: () => setSidebarCollapsed((v) => !v),
-      toggleDark: () => setDarkMode((v) => !v)
+      newNote: () => nativeApiRef.current.newNote(),
+      focusSearch: () => nativeApiRef.current.focusSearch(),
+      openSettings: () => nativeApiRef.current.openSettings(),
+      saveNow: () => nativeApiRef.current.saveNow(),
+      commandPalette: () => nativeApiRef.current.commandPalette(),
+      toggleSidebar: () => nativeApiRef.current.toggleSidebar(),
+      toggleDark: () => nativeApiRef.current.toggleDark()
     };
     return () => { delete window.__noteNative; };
-  });
+  }, []);
 
   // 思维导图与 AI 助手弹窗触发
   const handleOpenMindMap = (content) => {
@@ -633,9 +722,13 @@ export default function App() {
   };
 
   const handleInsertToNote = (textToInsert) => {
-    if (!currentNote) return;
-    const newContent = (currentNote.content || '') + textToInsert;
-    handleUpdateNote(currentNote.id, { content: newContent, content_json: null });
+    const note = currentNoteRef.current;
+    if (!note || !textToInsert) return;
+    if (typeof window.__noteInsertContent === 'function' && window.__noteInsertContent(textToInsert)) {
+      return;
+    }
+    const newContent = `${note.content || ''}${String(textToInsert).startsWith('\n') ? '' : '\n\n'}${textToInsert}`;
+    handleUpdateNote(note.id, { content: newContent, content_json: '' });
   };
 
   // 获取当前中间栏标题
@@ -718,9 +811,14 @@ export default function App() {
       onUnlockNote={handleUnlockNote}
       onRelockNote={handleRelockNote}
       onCloneNote={handleCloneNote}
+      unlockToken={currentNote ? unlockTokens[currentNote.id] : ''}
       layout={isPhone ? 'mobile' : 'desktop'}
       onBack={() => setMobilePane('list')}
     />
+  );
+
+  const workspaceFallback = (
+    <div className="flex-1 flex items-center justify-center text-xs text-gray-400">正在加载…</div>
   );
 
   const specialWorkspace =
@@ -784,13 +882,16 @@ export default function App() {
           onInsertToNote={handleInsertToNote}
         />
 
-        {/* 4. Mermaid 思维导图弹窗 */}
-        <MindMapModal
-          isOpen={isMindMapOpen}
-          onClose={() => setIsMindMapOpen(false)}
-          initialContent={mindMapContent}
-          onInsertToNote={handleInsertToNote}
-        />
+        {isMindMapOpen && (
+          <Suspense fallback={null}>
+            <MindMapModal
+              isOpen={isMindMapOpen}
+              onClose={() => setIsMindMapOpen(false)}
+              initialContent={mindMapContent}
+              onInsertToNote={handleInsertToNote}
+            />
+          </Suspense>
+        )}
 
         {/* 5. AI 与偏好设置面板 */}
         <SettingsModal
@@ -814,23 +915,34 @@ export default function App() {
         />
 
         {/* 6. 多端局域网双向同步与配对弹窗 */}
-        <SyncModal
-          isOpen={isSyncModalOpen}
-          onClose={() => setIsSyncModalOpen(false)}
-          role={isPhone ? 'client' : 'host'}
-          onSyncComplete={async () => {
-            await fetchNotes();
-            await fetchNotebooks();
-            await fetchMemos();
-          }}
-        />
+        {isSyncModalOpen && (
+          <Suspense fallback={null}>
+            <SyncModal
+              isOpen={isSyncModalOpen}
+              onClose={() => setIsSyncModalOpen(false)}
+              role={isPhone ? 'client' : 'host'}
+              onSyncComplete={async () => {
+                await fetchNotes();
+                await fetchNotebooks();
+                await fetchMemos();
+              }}
+            />
+          </Suspense>
+        )}
 
-        {/* 7. 全局 2D 交互式知识关系图谱弹窗 */}
-        <GraphViewModal
-          isOpen={isGraphModalOpen}
-          onClose={() => setIsGraphModalOpen(false)}
-          onSelectNote={handleSelectNote}
-        />
+        {isGraphModalOpen && (
+          <Suspense fallback={null}>
+            <GraphViewModal
+              isOpen={isGraphModalOpen}
+              onClose={() => setIsGraphModalOpen(false)}
+              onSelectNote={async (id) => {
+                setCurrentView('all');
+                setCurrentNotebookId(null);
+                await handleSelectNote(id);
+              }}
+            />
+          </Suspense>
+        )}
 
         {/* 8. 365 天创作打卡热力图浮层弹窗 */}
         {isHeatmapModalOpen && (
@@ -849,8 +961,11 @@ export default function App() {
     </>
   );
 
-  const phoneBody = specialWorkspace || (mobilePane === 'editor' ? editor : noteList);
-  const desktopBody = specialWorkspace || (
+  const suspendedWorkspace = specialWorkspace ? (
+    <Suspense fallback={workspaceFallback}>{specialWorkspace}</Suspense>
+  ) : null;
+  const phoneBody = suspendedWorkspace || (mobilePane === 'editor' ? editor : noteList);
+  const desktopBody = suspendedWorkspace || (
     <>
       {noteList}
       {editor}

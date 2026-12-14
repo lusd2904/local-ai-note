@@ -8,6 +8,7 @@ from openai import AsyncOpenAI
 from .ai_service import get_ai_config, get_openai_client, AIService
 from ..models import AudioRecord, Note
 from ..config import settings
+from ..database import SessionLocal
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +23,7 @@ class AudioService:
         # 尝试调用 Whisper 接口转录
         if config["api_key"]:
             try:
-                client = await get_openai_client(config)
+                client = get_openai_client(config)
                 with open(audio_path, "rb") as audio_file:
                     transcript_resp = await client.audio.transcriptions.create(
                         model=whisper_model,
@@ -72,38 +73,38 @@ class AudioService:
         }
 
     @staticmethod
-    async def process_audio_record(record_id: str, db: Session) -> AudioRecord:
-        """完整的音频分析流水线：转录 -> AI 会议纪要提炼 -> 更新数据库"""
-        record = db.query(AudioRecord).filter(AudioRecord.id == record_id).first()
-        if not record:
-            raise ValueError(f"AudioRecord {record_id} not found")
-
+    async def process_audio_record(record_id: str) -> Optional[AudioRecord]:
+        """Own a session for the entire background job, independently of the request."""
+        db = SessionLocal()
+        record = None
         try:
+            record = db.get(AudioRecord, record_id)
+            if not record:
+                return None
             record.status = "transcribing"
+            record.error_msg = ""
             db.commit()
-
-            # 1. 语音转录
             trans_result = await AudioService.transcribe_audio_file(record.file_path, db)
             record.transcription = trans_result.get("text", "")
             record.transcription_segments = json.dumps(trans_result.get("segments", []), ensure_ascii=False)
-
-            # 2. AI 会议纪要与待办生成
             record.status = "analyzing"
             db.commit()
-
             minutes_data = await AIService.generate_meeting_minutes(record.transcription, db)
             record.ai_summary = json.dumps(minutes_data, ensure_ascii=False)
             record.action_items = json.dumps(minutes_data.get("action_items", []), ensure_ascii=False)
-
             record.status = "completed"
             db.commit()
             db.refresh(record)
             return record
-
-        except Exception as e:
-            logger.error(f"Error processing audio record {record_id}: {e}")
-            record.status = "error"
-            record.error_msg = str(e)
-            db.commit()
-            db.refresh(record)
+        except Exception as exc:
+            logger.exception("Error processing audio record %s", record_id)
+            db.rollback()
+            record = db.get(AudioRecord, record_id)
+            if record:
+                record.status = "error"
+                record.error_msg = str(exc)
+                db.commit()
+                db.refresh(record)
             return record
+        finally:
+            db.close()

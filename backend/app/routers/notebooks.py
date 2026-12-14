@@ -3,18 +3,26 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from ..database import get_db
-from ..models import Notebook, Note
+from ..models import Notebook, Note, Database
+from ..services.deletion_service import add_tombstone
 from ..schemas import NotebookCreate, NotebookUpdate, NotebookOut
 
 router = APIRouter(prefix="/api/notebooks", tags=["Notebooks"])
 
 def get_all_descendant_ids(notebook_id: str, db: Session) -> List[str]:
-    """递归获取某个笔记本下的所有子孙笔记本 ID"""
-    descendant_ids = [notebook_id]
-    children = db.query(Notebook).filter(Notebook.parent_id == notebook_id).all()
-    for child in children:
-        descendant_ids.extend(get_all_descendant_ids(child.id, db))
-    return descendant_ids
+    """Read the tree once; tolerate legacy cycles without recursion or N+1 queries."""
+    children = {}
+    for nid, parent in db.query(Notebook.id, Notebook.parent_id).all():
+        children.setdefault(parent, []).append(nid)
+    result, visited, pending = [], set(), [notebook_id]
+    while pending:
+        nid = pending.pop()
+        if nid in visited:
+            continue
+        visited.add(nid)
+        result.append(nid)
+        pending.extend(children.get(nid, []))
+    return result
 
 @router.get("", response_model=List[NotebookOut])
 def get_all_notebooks(db: Session = Depends(get_db)):
@@ -53,7 +61,7 @@ def create_notebook(data: NotebookCreate, db: Session = Depends(get_db)):
         if not parent:
             raise HTTPException(status_code=404, detail="Parent notebook not found")
 
-    nb_data = data.dict()
+    nb_data = data.model_dump()
     nb_data["parent_id"] = parent_id
 
     nb = Notebook(**nb_data)
@@ -80,12 +88,15 @@ def update_notebook(notebook_id: str, data: NotebookUpdate, db: Session = Depend
     if not nb:
         raise HTTPException(status_code=404, detail="Notebook not found")
     
-    update_dict = data.dict(exclude_unset=True)
+    update_dict = data.model_dump(exclude_unset=True)
     if "parent_id" in update_dict:
         pid = update_dict["parent_id"]
         update_dict["parent_id"] = pid.strip() if pid and pid.strip() else None
-        if update_dict["parent_id"] == notebook_id:
-            raise HTTPException(status_code=400, detail="Cannot set a notebook as its own parent")
+        parent_id = update_dict["parent_id"]
+        if parent_id and not db.get(Notebook, parent_id):
+            raise HTTPException(404, "Parent notebook not found")
+        if parent_id in get_all_descendant_ids(notebook_id, db):
+            raise HTTPException(400, "笔记本不能移动到自身或子孙笔记本中")
 
     for key, value in update_dict.items():
         setattr(nb, key, value)
@@ -120,6 +131,14 @@ def delete_notebook(notebook_id: str, db: Session = Depends(get_db)):
         {"notebook_id": None}, synchronize_session=False
     )
 
+    db.query(Database).filter(Database.notebook_id.in_(all_ids_to_delete)).update(
+        {"notebook_id": None}, synchronize_session=False
+    )
+    for nid in all_ids_to_delete:
+        add_tombstone(db, "notebook", nid)
+    db.query(Notebook).filter(Notebook.id.in_(all_ids_to_delete)).update(
+        {"parent_id": None}, synchronize_session=False
+    )
     # 3. 批量删除这些文件夹
     db.query(Notebook).filter(Notebook.id.in_(all_ids_to_delete)).delete(synchronize_session=False)
     db.commit()

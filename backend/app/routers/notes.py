@@ -5,9 +5,9 @@ import secrets
 import hashlib
 import re
 from typing import List, Optional, Dict, Any
-from fastapi import APIRouter, Depends, HTTPException, Query, File, UploadFile, Form
+from fastapi import APIRouter, Depends, HTTPException, Query, File, UploadFile, Form, Header, Response
 from sqlalchemy.orm import Session
-from sqlalchemy import or_, desc, func
+from sqlalchemy import or_, and_, desc, func
 from ..database import get_db
 from ..models import Note, Notebook, AudioRecord, Database
 from ..schemas import (
@@ -15,6 +15,34 @@ from ..schemas import (
     NoteLockRequest, NoteUnlockRequest, NoteVerifyPasswordRequest,
     GraphDataOut, GraphNode, GraphLink, BacklinksOut, BacklinkItem
 )
+
+from ..services.note_security import (valid_token, require_token, issue_token, revoke_tokens,
+                                      check_password, LOCKED_SUMMARY)
+from ..services.deletion_service import delete_note_permanently
+
+def note_out(note, db, reveal=False, unlock_token=None):
+    try:
+        tags = json.loads(note.tags or "[]")
+    except (ValueError, TypeError):
+        tags = []
+    masked = note.is_locked and not reveal
+    return {
+        **{k: getattr(note, k) for k in ("id", "title", "notebook_id", "is_starred",
+           "is_trashed", "is_locked", "created_at", "updated_at")},
+        "content": "" if masked else note.content,
+        "content_json": "" if masked else note.content_json,
+        "summary": LOCKED_SUMMARY if masked else note.summary,
+        "tags": tags if isinstance(tags, list) else [],
+        "content_length": 0 if masked else len(note.content or ""),
+        "audio_count": db.query(AudioRecord).filter_by(note_id=note.id).count(),
+        "unlock_token": unlock_token,
+    }
+
+def get_existing_note(note_id, db):
+    note = db.get(Note, note_id)
+    if not note:
+        raise HTTPException(404, "Note not found")
+    return note
 
 def decode_text_bytes(content_bytes: bytes) -> str:
     for encoding in ['utf-8', 'utf-8-sig', 'gb18030', 'gbk', 'big5', 'latin1']:
@@ -47,8 +75,26 @@ def extract_content_from_file(filename: str, content_bytes: bytes) -> str:
             for s in soup(['script', 'style']):
                 s.extract()
             return soup.get_text(separator='\n\n', strip=True)
-        except Exception as e:
-            pass
+        except ImportError:
+            from html.parser import HTMLParser
+            class TextExtractor(HTMLParser):
+                def __init__(self):
+                    super().__init__(convert_charrefs=True)
+                    self.parts, self.hidden = [], 0
+                def handle_starttag(self, tag, attrs):
+                    if tag in ("script", "style"):
+                        self.hidden += 1
+                    elif not self.hidden:
+                        self.parts.append("\n")
+                def handle_endtag(self, tag):
+                    if tag in ("script", "style") and self.hidden:
+                        self.hidden -= 1
+                def handle_data(self, text):
+                    if not self.hidden:
+                        self.parts.append(text)
+            parser = TextExtractor()
+            parser.feed(decode_text_bytes(content_bytes))
+            return "".join(parser.parts).strip()
 
     return decode_text_bytes(content_bytes)
 
@@ -125,14 +171,13 @@ def get_notes(
         query = query.filter(Note.notebook_id == notebook_id)
     if is_starred is not None:
         query = query.filter(Note.is_starred == is_starred)
-    if tag:
-        query = query.filter(Note.tags.like(f"%{tag}%"))
     if keyword:
         query = query.filter(
             or_(
                 Note.title.ilike(f"%{keyword}%"),
-                Note.content.ilike(f"%{keyword}%"),
-                Note.summary.ilike(f"%{keyword}%")
+                and_(Note.is_locked == False, or_(
+                    Note.content.ilike(f"%{keyword}%"),
+                    Note.summary.ilike(f"%{keyword}%")))
             )
         )
 
@@ -152,6 +197,8 @@ def get_notes(
         except Exception:
             tags_list = []
 
+        if tag and (not isinstance(tags_list, list) or tag not in tags_list):
+            continue
         is_locked = bool(n.is_locked)
         full_content = n.content or ""
         preview = "" if is_locked else (n.summary or full_content[:240])
@@ -191,6 +238,10 @@ def get_note_stats(db: Session = Depends(get_db)):
 @router.post("", response_model=NoteOut)
 def create_note(data: NoteCreate, db: Session = Depends(get_db)):
     """新建笔记"""
+    if data.is_locked:
+        raise HTTPException(400, "请通过加锁接口设置密码")
+    if data.notebook_id and not db.get(Notebook, data.notebook_id):
+        raise HTTPException(404, "Notebook not found")
     tags_str = json.dumps(data.tags or [], ensure_ascii=False)
     note = Note(
         title=data.title or "无标题笔记",
@@ -224,198 +275,78 @@ def create_note(data: NoteCreate, db: Session = Depends(get_db)):
     }
 
 @router.get("/{note_id}", response_model=NoteOut)
-def get_note(note_id: str, db: Session = Depends(get_db)):
-    """获取单篇笔记详情"""
-    note = db.query(Note).filter(Note.id == note_id).first()
-    if not note:
-        raise HTTPException(status_code=404, detail="Note not found")
-    
-    audio_count = db.query(AudioRecord).filter(AudioRecord.note_id == note.id).count()
-    tags_list = []
-    try:
-        tags_list = json.loads(note.tags) if note.tags else []
-    except Exception:
-        tags_list = []
-
-    is_locked = bool(note.is_locked)
-    return {
-        "id": note.id,
-        "title": note.title,
-        "content": "" if is_locked else note.content,
-        "content_json": "" if is_locked else note.content_json,
-        "notebook_id": note.notebook_id,
-        "summary": "🔒 此重要笔记已设置密码锁定保护" if is_locked else note.summary,
-        "tags": tags_list,
-        "is_starred": note.is_starred,
-        "is_trashed": note.is_trashed,
-        "is_locked": is_locked,
-        "created_at": note.created_at,
-        "updated_at": note.updated_at,
-        "audio_count": audio_count,
-        "content_length": 0 if is_locked else len(note.content or "")
-    }
+def get_note(note_id: str, db: Session = Depends(get_db),
+             unlock_token: Optional[str] = Header(None, alias="X-Note-Unlock-Token")):
+    note = get_existing_note(note_id, db)
+    return note_out(note, db, reveal=valid_token(note_id, unlock_token))
 
 @router.put("/{note_id}", response_model=NoteOut)
-def update_note(note_id: str, data: NoteUpdate, db: Session = Depends(get_db)):
-    """更新笔记"""
-    note = db.query(Note).filter(Note.id == note_id).first()
-    if not note:
-        raise HTTPException(status_code=404, detail="Note not found")
-
-    update_data = data.dict(exclude_unset=True)
-    if "tags" in update_data and update_data["tags"] is not None:
-        note.tags = json.dumps(update_data["tags"], ensure_ascii=False)
-        del update_data["tags"]
-
-    for key, value in update_data.items():
+def update_note(note_id: str, data: NoteUpdate, db: Session = Depends(get_db),
+                unlock_token: Optional[str] = Header(None, alias="X-Note-Unlock-Token")):
+    note = get_existing_note(note_id, db)
+    updates = data.model_dump(exclude_unset=True)
+    if "is_locked" in updates:
+        if updates.pop("is_locked") != bool(note.is_locked):
+            raise HTTPException(403, "请通过密码锁定接口更改锁定状态")
+    reveal = valid_token(note_id, unlock_token)
+    if note.is_locked and set(updates) & {"title", "content", "content_json", "summary", "tags"}:
+        require_token(note, unlock_token)
+        reveal = True
+    if updates.get("notebook_id") and not db.get(Notebook, updates["notebook_id"]):
+        raise HTTPException(404, "Notebook not found")
+    for key, value in updates.items():
+        if key == "tags":
+            value = json.dumps(value or [], ensure_ascii=False)
         setattr(note, key, value)
-
     db.commit()
     db.refresh(note)
-
-    audio_count = db.query(AudioRecord).filter(AudioRecord.note_id == note.id).count()
-    tags_list = []
-    try:
-        tags_list = json.loads(note.tags) if note.tags else []
-    except Exception:
-        tags_list = []
-
-    return {
-        "id": note.id,
-        "title": note.title,
-        "content": note.content,
-        "content_json": note.content_json,
-        "notebook_id": note.notebook_id,
-        "summary": note.summary,
-        "tags": tags_list,
-        "is_starred": note.is_starred,
-        "is_trashed": note.is_trashed,
-        "is_locked": bool(note.is_locked),
-        "created_at": note.created_at,
-        "updated_at": note.updated_at,
-        "audio_count": audio_count
-    }
+    return note_out(note, db, reveal=reveal)
 
 @router.post("/{note_id}/lock", response_model=NoteOut)
-def lock_note(note_id: str, data: NoteLockRequest, db: Session = Depends(get_db)):
-    """给笔记加锁并设置独立密码"""
-    note = db.query(Note).filter(Note.id == note_id).first()
-    if not note:
-        raise HTTPException(status_code=404, detail="Note not found")
-
-    if not data.password or not data.password.strip():
-        raise HTTPException(status_code=400, detail="密码不能为空")
-
+def lock_note(note_id: str, data: NoteLockRequest, response: Response, db: Session = Depends(get_db),
+              unlock_token: Optional[str] = Header(None, alias="X-Note-Unlock-Token")):
+    note = get_existing_note(note_id, db)
+    require_token(note, unlock_token)
+    if not data.password.strip():
+        raise HTTPException(400, "密码不能为空")
     note.is_locked = True
     note.password_hash = hash_password(data.password)
     db.commit()
-    db.refresh(note)
-
-    audio_count = db.query(AudioRecord).filter(AudioRecord.note_id == note.id).count()
-    tags_list = []
-    try:
-        tags_list = json.loads(note.tags) if note.tags else []
-    except Exception:
-        tags_list = []
-
-    return {
-        "id": note.id,
-        "title": note.title,
-        "content": "",
-        "content_json": "",
-        "notebook_id": note.notebook_id,
-        "summary": "🔒 此重要笔记已设置密码锁定保护",
-        "tags": tags_list,
-        "is_starred": note.is_starred,
-        "is_trashed": note.is_trashed,
-        "is_locked": True,
-        "created_at": note.created_at,
-        "updated_at": note.updated_at,
-        "audio_count": audio_count
-    }
+    revoke_tokens(note_id)
+    token = issue_token(note_id)
+    response.headers["X-Note-Unlock-Token"] = token
+    return note_out(note, db, unlock_token=token)
 
 @router.post("/{note_id}/verify-password", response_model=NoteOut)
-def verify_note_password(note_id: str, data: NoteVerifyPasswordRequest, db: Session = Depends(get_db)):
-    """
-    二次验证笔记密码，验证通过后返回完整笔记内容
-    🔐 安全特性：自动检测旧版 SHA-256 密码哈希并静默升级为 PBKDF2
-    """
-    note = db.query(Note).filter(Note.id == note_id).first()
-    if not note:
-        raise HTTPException(status_code=404, detail="Note not found")
-
+def verify_note_password(note_id: str, data: NoteVerifyPasswordRequest, response: Response,
+                         db: Session = Depends(get_db)):
+    note = get_existing_note(note_id, db)
     if note.is_locked:
-        if not note.password_hash or not verify_password(note.password_hash, data.password):
-            raise HTTPException(status_code=400, detail="密码错误")
-
-        # 🔐 自动升级旧版密码哈希为新版标准 PBKDF2 格式
-        if note.password_hash and not note.password_hash.startswith("pbkdf2$"):
-            new_hash = hash_password(data.password)
-            note.password_hash = new_hash
+        check_password(note, data.password, verify_password)
+        if not note.password_hash.startswith("pbkdf2$"):
+            note.password_hash = hash_password(data.password)
             db.commit()
-            db.refresh(note)
-
-    audio_count = db.query(AudioRecord).filter(AudioRecord.note_id == note.id).count()
-    tags_list = []
-    try:
-        tags_list = json.loads(note.tags) if note.tags else []
-    except Exception:
-        tags_list = []
-
-    return {
-        "id": note.id,
-        "title": note.title,
-        "content": note.content,
-        "content_json": note.content_json,
-        "notebook_id": note.notebook_id,
-        "summary": note.summary,
-        "tags": tags_list,
-        "is_starred": note.is_starred,
-        "is_trashed": note.is_trashed,
-        "is_locked": bool(note.is_locked),
-        "created_at": note.created_at,
-        "updated_at": note.updated_at,
-        "audio_count": audio_count
-    }
+    token = issue_token(note_id)
+    response.headers["X-Note-Unlock-Token"] = token
+    return note_out(note, db, reveal=True, unlock_token=token)
 
 @router.post("/{note_id}/unlock", response_model=NoteOut)
 def unlock_note(note_id: str, data: NoteUnlockRequest, db: Session = Depends(get_db)):
-    """解除笔记密码锁定"""
-    note = db.query(Note).filter(Note.id == note_id).first()
-    if not note:
-        raise HTTPException(status_code=404, detail="Note not found")
-
+    note = get_existing_note(note_id, db)
     if note.is_locked:
-        if not note.password_hash or not verify_password(note.password_hash, data.password):
-            raise HTTPException(status_code=400, detail="密码错误")
-
+        check_password(note, data.password, verify_password)
     note.is_locked = False
     note.password_hash = None
     db.commit()
-    db.refresh(note)
+    revoke_tokens(note_id)
+    return note_out(note, db, reveal=True)
 
-    audio_count = db.query(AudioRecord).filter(AudioRecord.note_id == note.id).count()
-    tags_list = []
-    try:
-        tags_list = json.loads(note.tags) if note.tags else []
-    except Exception:
-        tags_list = []
-
-    return {
-        "id": note.id,
-        "title": note.title,
-        "content": note.content,
-        "content_json": note.content_json,
-        "notebook_id": note.notebook_id,
-        "summary": note.summary,
-        "tags": tags_list,
-        "is_starred": note.is_starred,
-        "is_trashed": note.is_trashed,
-        "is_locked": False,
-        "created_at": note.created_at,
-        "updated_at": note.updated_at,
-        "audio_count": audio_count
-    }
+@router.post("/{note_id}/relock")
+def relock_note(note_id: str, db: Session = Depends(get_db),
+                unlock_token: Optional[str] = Header(None, alias="X-Note-Unlock-Token")):
+    get_existing_note(note_id, db)
+    revoke_tokens(note_id, unlock_token)
+    return {"status": "locked"}
 
 @router.delete("/{note_id}")
 def delete_note(note_id: str, permanent: bool = False, db: Session = Depends(get_db)):
@@ -425,7 +356,7 @@ def delete_note(note_id: str, permanent: bool = False, db: Session = Depends(get
         raise HTTPException(status_code=404, detail="Note not found")
 
     if permanent:
-        db.delete(note)
+        delete_note_permanently(db, note)
         db.commit()
         return {"status": "success", "message": "Note permanently deleted"}
     else:
@@ -446,13 +377,16 @@ def restore_note(note_id: str, db: Session = Depends(get_db)):
 @router.delete("/trash/empty")
 def empty_trash(db: Session = Depends(get_db)):
     """清空废纸篓 (包括笔记与多维数据表)"""
-    db.query(Note).filter(Note.is_trashed == True).delete()
-    db.query(Database).filter(Database.is_archived == True).delete()
+    for note in db.query(Note).filter(Note.is_trashed == True).all():
+        delete_note_permanently(db, note)
+    for table in db.query(Database).filter(Database.is_archived == True).all():
+        db.delete(table)
     db.commit()
     return {"status": "success", "message": "Trash emptied successfully"}
 
 @router.get("/{note_id}/export/{format}")
-def export_note(note_id: str, format: str, db: Session = Depends(get_db)):
+def export_note(note_id: str, format: str, db: Session = Depends(get_db),
+                unlock_token: Optional[str] = Header(None, alias="X-Note-Unlock-Token")):
     """导出单篇笔记为指定格式"""
     from fastapi.responses import FileResponse
     from urllib.parse import quote
@@ -461,6 +395,8 @@ def export_note(note_id: str, format: str, db: Session = Depends(get_db)):
     note = db.query(Note).filter(Note.id == note_id).first()
     if not note:
         raise HTTPException(status_code=404, detail="Note not found")
+
+    require_token(note, unlock_token)
 
     tags_list = []
     try:
@@ -504,7 +440,8 @@ def export_note(note_id: str, format: str, db: Session = Depends(get_db)):
     )
 
 @router.post("/{note_id}/clone", response_model=NoteOut)
-def clone_note(note_id: str, db: Session = Depends(get_db)):
+def clone_note(note_id: str, db: Session = Depends(get_db),
+               unlock_token: Optional[str] = Header(None, alias="X-Note-Unlock-Token")):
     """
     克隆单篇笔记
     安全策略：克隆后的笔记自动解除加密锁定，避免密码共享风险
@@ -513,6 +450,7 @@ def clone_note(note_id: str, db: Session = Depends(get_db)):
     if not original:
         raise HTTPException(status_code=404, detail="Note not found")
 
+    require_token(original, unlock_token)
     new_note = Note(
         title=f"{original.title} (副本)" if original.title else "无标题笔记 (副本)",
         content=original.content,
@@ -654,7 +592,7 @@ def get_knowledge_graph(db: Session = Depends(get_db)):
     tag_nodes: Dict[str, GraphNode] = {}
 
     for n in notes:
-        content = n.content or ""
+        content = "" if n.is_locked else (n.content or "")
         # 匹配 [[目标笔记]]
         matches = link_pattern.findall(content)
         for target_text in matches:
@@ -731,6 +669,8 @@ def get_note_backlinks(note_id: str, db: Session = Depends(get_db)):
     patterns = [p for p in patterns if p is not None]
 
     for n in all_notes:
+        if n.is_locked:
+            continue
         content = n.content or ""
         matched = False
         snippet = ""

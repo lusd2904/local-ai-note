@@ -59,6 +59,7 @@ class NoteUpdate(BaseModel):
     is_locked: Optional[bool] = None
 
 class NoteOut(NoteBase):
+    unlock_token: Optional[str] = None
     id: str
     created_at: datetime
     updated_at: datetime
@@ -105,6 +106,8 @@ class AudioRecordOut(BaseModel):
 
 # ----------------- AI 相关请求/响应 -----------------
 class AIAnalyzeRequest(BaseModel):
+    provider: Optional[str] = None
+    model_name: Optional[str] = None
     note_id: Optional[str] = None
     content: str
     action: str  # "summary", "polish", "expand", "translate", "mindmap", "extract_tags"
@@ -115,6 +118,8 @@ class AIChatMessage(BaseModel):
     content: str
 
 class AIChatRequest(BaseModel):
+    provider: Optional[str] = None
+    model_name: Optional[str] = None
     note_id: Optional[str] = None
     note_title: Optional[str] = ""
     note_content: Optional[str] = ""
@@ -381,3 +386,11 @@ class DatabaseOut(BaseModel):
 
 
 
+
+class AITestConnectionRequest(BaseModel):
+    provider: Optional[str] = None
+    base_url: Optional[str] = None
+    api_key: Optional[str] = None
+    model_name: Optional[str] = None
+    reasoning_effort: Optional[str] = None
+    temperature: Optional[float] = None

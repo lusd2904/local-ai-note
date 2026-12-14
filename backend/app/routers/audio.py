@@ -11,6 +11,10 @@ from ..models import AudioRecord, Note, Notebook
 from ..schemas import AudioRecordOut
 from ..services.audio_service import AudioService
 from ..config import AUDIO_DIR
+from ..services.deletion_service import delete_audio_file
+
+MAX_AUDIO_SIZE = 100 * 1024 * 1024
+AUDIO_EXTENSIONS = {".mp3", ".m4a", ".wav", ".aac", ".ogg", ".flac", ".webm", ".mp4", ".opus"}
 
 router = APIRouter(prefix="/api/audio", tags=["Audio & Meeting Minutes"])
 
@@ -73,20 +77,29 @@ async def upload_audio(
     db: Session = Depends(get_db)
 ):
     """上传录音文件 (mp3/m4a/wav/aac等) 并触发智能转录与纪要分析"""
-    ext = os.path.splitext(file.filename)[1].lower() or ".mp3"
-    unique_filename = f"{uuid.uuid4()}{ext}"
-    dest_path = AUDIO_DIR / unique_filename
-
-    # 保存文件到本地物理磁盘
+    filename = file.filename or "recording.mp3"
+    ext = os.path.splitext(filename)[1].lower()
+    if ext not in AUDIO_EXTENSIONS:
+        raise HTTPException(400, "不支持的音频格式")
+    actual_note_id = note_id if note_id and note_id != "undefined" else None
+    if actual_note_id and not db.get(Note, actual_note_id):
+        raise HTTPException(404, "Note not found")
+    dest_path = AUDIO_DIR / f"{uuid.uuid4()}{ext}"
     file_size = 0
-    async with aiofiles.open(dest_path, "wb") as out_file:
-        while content := await file.read(1024 * 1024):
-            file_size += len(content)
-            await out_file.write(content)
+    try:
+        async with aiofiles.open(dest_path, "wb") as out_file:
+            while content := await file.read(1024 * 1024):
+                file_size += len(content)
+                if file_size > MAX_AUDIO_SIZE:
+                    raise HTTPException(413, "音频文件不能超过 100MB")
+                await out_file.write(content)
+    except Exception:
+        dest_path.unlink(missing_ok=True)
+        raise
 
     record = AudioRecord(
-        note_id=note_id if note_id and note_id != "undefined" else None,
-        file_name=file.filename,
+        note_id=actual_note_id,
+        file_name=filename,
         file_path=str(dest_path),
         file_size=file_size,
         mime_type=file.content_type or "audio/mpeg",
@@ -98,7 +111,7 @@ async def upload_audio(
 
     if auto_process:
         # 异步执行 ASR 转录与 AI 纪要提炼
-        background_tasks.add_task(AudioService.process_audio_record, record.id, db)
+        background_tasks.add_task(AudioService.process_audio_record, record.id)
 
     return format_record_dict(record)
 
@@ -112,7 +125,7 @@ async def process_audio(record_id: str, background_tasks: BackgroundTasks, db: S
     record.status = "processing"
     db.commit()
 
-    background_tasks.add_task(AudioService.process_audio_record, record.id, db)
+    background_tasks.add_task(AudioService.process_audio_record, record.id)
     return format_record_dict(record)
 
 @router.post("/{record_id}/convert-to-note")
@@ -180,11 +193,7 @@ def delete_audio_record(record_id: str, db: Session = Depends(get_db)):
     if not record:
         raise HTTPException(status_code=404, detail="AudioRecord not found")
 
-    if os.path.exists(record.file_path):
-        try:
-            os.remove(record.file_path)
-        except Exception:
-            pass
+    delete_audio_file(record.file_path)
 
     db.delete(record)
     db.commit()

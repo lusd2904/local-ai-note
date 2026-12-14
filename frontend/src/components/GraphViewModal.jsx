@@ -1,7 +1,6 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { 
-  X, Maximize2, Minimize2, RefreshCw, ZoomIn, ZoomOut, 
-  Layers, Search, Share2, Tag, BookOpen, Info
+  X, Maximize2, Minimize2, RefreshCw, Share2, Tag, BookOpen
 } from 'lucide-react';
 import { getKnowledgeGraph } from '../api/client';
 import { localDb } from '../services/localDb';
@@ -11,7 +10,6 @@ export default function GraphViewModal({ isOpen, onClose, onSelectNote }) {
   const [graphData, setGraphData] = useState({ nodes: [], links: [] });
   const [loading, setLoading] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [searchFilter, setSearchFilter] = useState('');
   const [showTags, setShowTags] = useState(true);
   const [hoveredNode, setHoveredNode] = useState(null);
 
@@ -20,6 +18,7 @@ export default function GraphViewModal({ isOpen, onClose, onSelectNote }) {
   const nodesRef = useRef([]);
   const linksRef = useRef([]);
   const animFrameRef = useRef(null);
+  const sleepingRef = useRef(false);
   const isDraggingRef = useRef(false);
   const dragTargetRef = useRef(null);
   const lastMousePosRef = useRef({ x: 0, y: 0 });
@@ -66,16 +65,20 @@ export default function GraphViewModal({ isOpen, onClose, onSelectNote }) {
       console.error('Failed to load knowledge graph:', err);
     } finally {
       setLoading(false);
+      wakeLoopRef.current();
     }
   };
 
   // 物理模拟与 Canvas 渲染循环 (60fps)
   const render = useCallback(() => {
+    animFrameRef.current = null;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
-    const width = canvas.width;
-    const height = canvas.height;
+    const dpr = window.devicePixelRatio || 1;
+    const width = canvas.clientWidth || Math.max(1, Math.floor(canvas.width / dpr));
+    const height = canvas.clientHeight || Math.max(1, Math.floor(canvas.height / dpr));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     // 1. 物理受力计算 (排斥力 + 弹簧拉力 + 阻尼)
     const nodes = nodesRef.current;
@@ -201,20 +204,53 @@ export default function GraphViewModal({ isOpen, onClose, onSelectNote }) {
     });
 
     ctx.restore();
+    const energy = nodes.reduce((sum, node) => sum + node.vx * node.vx + node.vy * node.vy, 0);
+    const interacting = Boolean(dragTargetRef.current || isDraggingRef.current);
+    if (!interacting && (nodes.length === 0 || energy < 0.2)) {
+      sleepingRef.current = true;
+      return;
+    }
+    sleepingRef.current = false;
     animFrameRef.current = requestAnimationFrame(render);
   }, [showTags, hoveredNode]);
 
-  // 启动渲染循环
-  useEffect(() => {
-    if (!isOpen) return;
-    const canvas = canvasRef.current;
-    if (canvas) {
-      canvas.width = canvas.parentElement.clientWidth;
-      canvas.height = canvas.parentElement.clientHeight;
+  const wakeLoopRef = useRef(() => {});
+  wakeLoopRef.current = () => {
+    sleepingRef.current = false;
+    if (animFrameRef.current == null) {
+      animFrameRef.current = requestAnimationFrame(render);
     }
+  };
+
+  // 启动渲染循环，并按设备像素比同步画布尺寸
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    const canvas = canvasRef.current;
+    const parent = canvas?.parentElement;
+    const applySize = () => {
+      if (!canvas || !canvas.parentElement) return;
+      const rect = canvas.parentElement.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      const cssW = Math.max(1, Math.floor(rect.width));
+      const cssH = Math.max(1, Math.floor(rect.height));
+      canvas.width = Math.floor(cssW * dpr);
+      canvas.height = Math.floor(cssH * dpr);
+      canvas.style.width = `${cssW}px`;
+      canvas.style.height = `${cssH}px`;
+    };
+    applySize();
+    const observer = new ResizeObserver(() => {
+      applySize();
+      wakeLoopRef.current();
+    });
+    if (parent) observer.observe(parent);
+    sleepingRef.current = false;
     animFrameRef.current = requestAnimationFrame(render);
     return () => {
+      observer.disconnect();
       if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
+      animFrameRef.current = null;
+      sleepingRef.current = false;
     };
   }, [isOpen, render]);
 
@@ -231,6 +267,7 @@ export default function GraphViewModal({ isOpen, onClose, onSelectNote }) {
 
   // 鼠标与手势交互
   const handleMouseDown = (e) => {
+    wakeLoopRef.current();
     const { x, y, sx, sy } = getCanvasPos(e.clientX, e.clientY);
     lastMousePosRef.current = { x: sx, y: sy };
 
@@ -255,11 +292,13 @@ export default function GraphViewModal({ isOpen, onClose, onSelectNote }) {
     if (dragTargetRef.current) {
       dragTargetRef.current.x = x;
       dragTargetRef.current.y = y;
+      wakeLoopRef.current();
       return;
     }
 
     // 平移画布
     if (isDraggingRef.current) {
+      wakeLoopRef.current();
       const dx = sx - lastMousePosRef.current.x;
       const dy = sy - lastMousePosRef.current.y;
       transformRef.current.x += dx;
@@ -296,11 +335,13 @@ export default function GraphViewModal({ isOpen, onClose, onSelectNote }) {
     const zoomFactor = e.deltaY < 0 ? 1.1 : 0.9;
     const newScale = Math.min(3.0, Math.max(0.3, transformRef.current.scale * zoomFactor));
     transformRef.current.scale = newScale;
+    wakeLoopRef.current();
   };
 
   // 重置视角
   const handleResetView = () => {
     transformRef.current = { x: 0, y: 0, scale: 1 };
+    wakeLoopRef.current();
     loadGraphData();
   };
 
