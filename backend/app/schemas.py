@@ -1,6 +1,6 @@
 from datetime import datetime
 from typing import List, Optional, Any, Dict
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 # ----------------- 笔记本 (Notebook) -----------------
 class NotebookBase(BaseModel):
@@ -26,8 +26,7 @@ class NotebookOut(NotebookBase):
     updated_at: datetime
     note_count: Optional[int] = 0
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class NotebookTreeOut(NotebookOut):
     children: List["NotebookTreeOut"] = []
@@ -66,8 +65,7 @@ class NoteOut(NoteBase):
     audio_count: Optional[int] = 0
     content_length: Optional[int] = 0
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class NoteStatsOut(BaseModel):
     total: int = 0
@@ -101,8 +99,7 @@ class AudioRecordOut(BaseModel):
     error_msg: Optional[str] = ""
     created_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 # ----------------- AI 相关请求/响应 -----------------
 class AIAnalyzeRequest(BaseModel):
@@ -150,8 +147,7 @@ class AISettingOut(BaseModel):
     whisper_model: str
     temperature: float
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 # ----------------- 闪念速记 (Memo) -----------------
@@ -177,8 +173,7 @@ class MemoOut(MemoBase):
     created_at: datetime
     updated_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class MemoConvertToNoteRequest(BaseModel):
     memo_ids: List[str]
@@ -341,14 +336,13 @@ class DatabaseRowOut(DatabaseRowBase):
     created_at: datetime
     updated_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class DatabaseBase(BaseModel):
     title: str = "未命名数据表"
     icon: Optional[str] = "📊"
     description: Optional[str] = ""
-    schema: List[ColumnSchema] = []
+    schema_: List[ColumnSchema] = Field(default_factory=list, alias="schema")
     views: List[ViewConfig] = []
     notebook_id: Optional[str] = None
 
@@ -356,7 +350,7 @@ class DatabaseCreate(BaseModel):
     title: str = "未命名数据表"
     icon: Optional[str] = "📊"
     description: Optional[str] = ""
-    schema: Optional[List[ColumnSchema]] = None
+    schema_: Optional[List[ColumnSchema]] = Field(default=None, alias="schema")
     views: Optional[List[ViewConfig]] = None
     notebook_id: Optional[str] = None
 
@@ -364,7 +358,7 @@ class DatabaseUpdate(BaseModel):
     title: Optional[str] = None
     icon: Optional[str] = None
     description: Optional[str] = None
-    schema: Optional[List[ColumnSchema]] = None
+    schema_: Optional[List[ColumnSchema]] = Field(default=None, alias="schema")
     views: Optional[List[ViewConfig]] = None
     notebook_id: Optional[str] = None
 
@@ -373,15 +367,14 @@ class DatabaseOut(BaseModel):
     title: str
     icon: str
     description: str
-    schema: List[ColumnSchema]
+    schema_: List[ColumnSchema] = Field(alias="schema")
     views: List[ViewConfig]
     notebook_id: Optional[str]
     rows: List[DatabaseRowOut] = []
     created_at: datetime
     updated_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 

@@ -195,7 +195,7 @@ def create_database(
     db: Session = Depends(get_db)
 ):
     """创建新数据表"""
-    schema_data = [col.model_dump() for col in db_in.schema] if db_in.schema is not None else DEFAULT_SCHEMA
+    schema_data = [col.model_dump() for col in db_in.schema_] if db_in.schema_ is not None else DEFAULT_SCHEMA
     views_data = [v.model_dump() for v in db_in.views] if db_in.views is not None else DEFAULT_VIEWS
 
     new_db = Database(
@@ -246,8 +246,8 @@ def update_database(id: str, db_in: DatabaseUpdate, db: Session = Depends(get_db
         db_item.icon = db_in.icon
     if db_in.description is not None:
         db_item.description = db_in.description
-    if db_in.schema is not None:
-        schema_data = [col.model_dump() for col in db_in.schema]
+    if db_in.schema_ is not None:
+        schema_data = [col.model_dump() for col in db_in.schema_]
         db_item.schema_json = json.dumps(schema_data, ensure_ascii=False)
     if db_in.views is not None:
         views_data = [v.model_dump() for v in db_in.views]

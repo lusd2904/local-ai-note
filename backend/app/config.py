@@ -1,6 +1,6 @@
 import os
 from pathlib import Path
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # 基础路径
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -35,8 +35,6 @@ class Settings(BaseSettings):
     AI_BASE_URL: str = os.getenv("AI_BASE_URL", "https://api.anthropic.com/v1")
     AI_MODEL: str = os.getenv("AI_MODEL", "claude-3-7-sonnet-20250219")
     
-    class Config:
-        env_file = ".env"
-        extra = "allow"
+    model_config = SettingsConfigDict(env_file=".env", extra="allow")
 
 settings = Settings()
